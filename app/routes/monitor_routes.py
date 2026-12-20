@@ -1,8 +1,8 @@
 # -*- coding: utf-8 -*-
 """
-监控控制 API 路由
+通知触发 API 路由
 
-提供监控的启动、停止等控制接口。
+提供通知渠道测试与手动触发接口。
 """
 
 import os
@@ -23,18 +23,11 @@ from core.notifier import (
 logger = logging.getLogger(__name__)
 
 # 创建蓝图
-monitor_bp = Blueprint('monitor', __name__, url_prefix='/api/monitor')
 trigger_bp = Blueprint('trigger', __name__, url_prefix='/api')
 
 # 路径配置
 PROJECT_ROOT = os.path.dirname(os.path.dirname(os.path.dirname(__file__)))
 CONFIG_DIR = os.path.join(PROJECT_ROOT, 'configs')
-DEFAULT_CONFIG_PATH = os.path.join(CONFIG_DIR, 'default.yaml')
-MAIN_SCRIPT_PATH = os.path.join(PROJECT_ROOT, 'main.py')
-
-# 全局状态（由 app.py 的 MonitorState 管理）
-# 这里定义占位函数，实际由 app.py 初始化时注入
-_monitor_state = None
 
 
 def _get_config_manager() -> ConfigManager:
@@ -47,132 +40,6 @@ def _get_config_manager() -> ConfigManager:
         pass
     env_dir = os.environ.get('TASKNYA_CONFIG_DIR') or CONFIG_DIR
     return ConfigManager(config_dir=env_dir)
-
-
-def init_monitor_state(state):
-    """
-    初始化监控状态管理器
-    
-    Args:
-        state: MonitorState 实例
-    """
-    global _monitor_state
-    _monitor_state = state
-
-
-@monitor_bp.route('/start', methods=['POST'])
-def start_monitor():
-    """
-    启动监控
-    
-    Returns:
-        JSON: 启动结果
-    """
-    if _monitor_state is None:
-        return jsonify({
-            'status': 'error',
-            'message': '监控状态未初始化'
-        }), 500
-    
-    if _monitor_state.is_running():
-        return jsonify({
-            'status': 'error',
-            'message': '监控程序已在运行'
-        }), 400
-    
-    try:
-        # 新任务服务正在运行时，避免同时启动旧版默认监控任务
-        conflict = _monitor_state.get_conflict_message() if hasattr(_monitor_state, 'get_conflict_message') else None
-        if conflict:
-            return jsonify({
-                'status': 'error',
-                'message': conflict
-            }), 409
-
-        config_manager = _get_config_manager()
-        if not os.path.exists(config_manager.default_config_path):
-            return jsonify({
-                'status': 'error',
-                'message': '配置文件不存在'
-            }), 400
-
-        _monitor_state.start()
-        logger.info("监控程序已启动")
-        
-        return jsonify({
-            'status': 'success',
-            'message': '监控程序已启动'
-        })
-        
-    except Exception as e:
-        logger.error(f"启动监控失败: {str(e)}")
-        return jsonify({
-            'status': 'error',
-            'message': str(e)
-        }), 500
-
-
-@monitor_bp.route('/stop', methods=['POST'])
-def stop_monitor():
-    """
-    停止监控
-    
-    Returns:
-        JSON: 停止结果
-    """
-    if _monitor_state is None:
-        return jsonify({
-            'status': 'error',
-            'message': '监控状态未初始化'
-        }), 500
-    
-    if not _monitor_state.is_running():
-        return jsonify({
-            'status': 'error',
-            'message': '监控程序未在运行'
-        }), 400
-    
-    try:
-        success = _monitor_state.stop()
-        
-        if success:
-            logger.info("监控程序已停止")
-            return jsonify({
-                'status': 'success',
-                'message': '监控程序已停止'
-            })
-        else:
-            return jsonify({
-                'status': 'error',
-                'message': '停止监控程序失败'
-            }), 500
-            
-    except Exception as e:
-        logger.error(f"停止监控失败: {str(e)}")
-        return jsonify({
-            'status': 'error',
-            'message': str(e)
-        }), 500
-
-
-@monitor_bp.route('/status', methods=['GET'])
-def get_status():
-    """
-    获取监控状态
-    
-    Returns:
-        JSON: 当前监控状态
-    """
-    if _monitor_state is None:
-        return jsonify({
-            'status': 'unknown',
-            'running': False
-        })
-    
-    return jsonify({
-        'status': 'running' if _monitor_state.is_running() else 'stopped',
-        'running': _monitor_state.is_running()
-    })
 
 
 @trigger_bp.route('/test-notification/<channel>', methods=['POST'])
@@ -199,13 +66,7 @@ def test_notification(channel):
         form_config = {}
 
     manager = _get_config_manager()
-    source_config = None
-    try:
-        from app.routes.config_routes import _resolve_source_config
-        source_config = _resolve_source_config(manager, body.get('source'))
-    except Exception:
-        source_config = None
-    saved_config = source_config or manager.load_config()
+    saved_config = manager.load_config()
 
     channel_config = dict(form_config.get(channel, {}))
     saved_channel = saved_config.get(channel, {})
@@ -310,9 +171,6 @@ def trigger_notification():
         "project_name": "项目名"
     }
     """
-    if _monitor_state is None:
-        return jsonify({'status': 'error', 'message': '监控服务未初始化'}), 500
-
     body = request.get_json(silent=True) or {}
 
     config_manager = _get_config_manager()

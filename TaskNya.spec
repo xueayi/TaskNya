@@ -10,7 +10,7 @@ a = Analysis(
         ('app/templates', 'app/templates'),
         ('app/static', 'app/static'),
         ('configs', 'configs'),
-        ('main.py', '.'),
+        ('VERSION', '.'),
     ],
     hiddenimports=[],
     hookspath=[],

@@ -3,16 +3,11 @@
 旧版升级与整合回归测试
 
 覆盖：配置字典构造、持续目录监控索引、CLI 端口与 API 生命周期、
-WebSocket 独立队列、配置隐私与校验、旧版页面与路由整合、JSON 编辑类型保持。
+配置隐私与校验、任务与触发路由整合、旧版控制台移除。
 """
 
 import copy
-import json
-import logging
 import os
-import re
-import shutil
-import subprocess
 import sys
 import threading
 import time
@@ -31,7 +26,6 @@ from core.config import (
     restore_masked_config,
 )
 from core.monitor import MonitorManager
-from app.websocket import WebSocketManager, WebSocketLogHandler
 
 
 def _base_monitor_config(**overrides):
@@ -261,82 +255,6 @@ def test_cli_port_override_and_api_server_lifecycle():
     assert lifecycle["thread_join"] is True
 
 
-def test_websocket_fanout_uses_independent_connection_queues():
-    class FakeWebSocket:
-        def __init__(self):
-            self.connected = True
-            self.sent = []
-            self._lock = threading.Lock()
-
-        def send(self, message):
-            with self._lock:
-                self.sent.append(message)
-
-        def close(self):
-            self.connected = False
-
-    manager = WebSocketManager()
-    ws1 = FakeWebSocket()
-    ws2 = FakeWebSocket()
-    threads = [
-        threading.Thread(
-            target=manager.handle_connection,
-            args=(ws, lambda: "stopped"),
-            daemon=True,
-        )
-        for ws in (ws1, ws2)
-    ]
-    for thread in threads:
-        thread.start()
-
-    try:
-        assert _wait_until(lambda: len(manager.clients) == 2, timeout=2.0)
-        assert _wait_until(
-            lambda: len(ws1.sent) >= 1 and len(ws2.sent) >= 1, timeout=2.0
-        )
-
-        handler = manager.get_log_handler()
-        handler.setFormatter(logging.Formatter("%(message)s"))
-        record = logging.LogRecord(
-            name="test",
-            level=logging.INFO,
-            pathname="",
-            lineno=0,
-            msg="独立队列日志A",
-            args=(),
-            exc_info=None,
-        )
-        handler.emit(record)
-        manager.broadcast_status("running")
-
-        def both_got_messages():
-            for ws in (ws1, ws2):
-                parsed = [json.loads(item) for item in ws.sent]
-                has_log = any(
-                    item.get("type") == "log" and "独立队列日志A" in item.get("message", "")
-                    for item in parsed
-                )
-                has_status = any(
-                    item.get("type") == "status"
-                    and item.get("data", {}).get("status") == "running"
-                    for item in parsed
-                )
-                if not (has_log and has_status):
-                    return False
-            return True
-
-        assert _wait_until(both_got_messages, timeout=2.0), "两个连接应各自收到完整消息"
-    finally:
-        ws1.connected = False
-        ws2.connected = False
-        for thread in threads:
-            thread.join(timeout=2.0)
-
-    # 独立处理器仍保持原有构造方式
-    queue_obj = WebSocketLogHandler(manager.message_queue)
-    assert queue_obj.message_queue is manager.message_queue
-
-
 def _legacy_config_paths(tmp_path):
     config_dir = tmp_path / "configs"
     config_dir.mkdir(parents=True, exist_ok=True)
@@ -395,162 +313,6 @@ def _create_temp_app(tmp_path, monkeypatch, default_config=None):
     application = create_app()
     application.config["TESTING"] = True
     return application, config_dir, data_dir
-
-
-def test_config_routes_mask_secrets_validate_and_do_not_clobber_default(tmp_path, monkeypatch):
-    application, config_dir, _ = _create_temp_app(
-        tmp_path, monkeypatch, PRIVATE_DEFAULT_CONFIG
-    )
-    default_path = config_dir / "default.yaml"
-    raw_before = default_path.read_bytes()
-
-    with application.test_client() as client:
-        resp = client.get("/api/config")
-        assert resp.status_code == 200
-        masked = resp.get_json()
-        assert masked["monitor"]["project_name"] == "原始任务"
-        assert masked["monitor"]["check_api_auth_token"] == MASK_VALUE
-        assert masked["monitor"]["webdav_password"] == MASK_VALUE
-        assert masked["monitor"]["webdav_username"] == "alice"
-        assert masked["monitor"]["check_directory_source"] == "webdav"
-        assert masked["monitor"]["condition_mode"] == "or"
-        assert masked["monitor"]["continuous_mode"] is True
-        assert masked["webhook"]["url"] == MASK_VALUE
-        assert masked["wecom"]["url"] == MASK_VALUE
-        assert masked["generic_webhook"]["url"] == MASK_VALUE
-        assert masked["generic_webhook"]["headers"]["Authorization"] == MASK_VALUE
-        assert masked["generic_webhook"]["headers"]["Content-Type"] == "application/json"
-        assert masked["generic_webhook"]["style"] == "markdown"
-        assert masked["generic_webhook"]["max_items"] == 7
-        assert masked["email"]["smtp_password"] == MASK_VALUE
-        for secret in (
-            "api-secret-token",
-            "dav-secret-pass",
-            "feishu-secret",
-            "hook-secret",
-            "header-secret",
-            "mail-secret-pass",
-            "key-secret",
-        ):
-            assert secret not in json.dumps(masked, ensure_ascii=False)
-        assert default_path.read_bytes() == raw_before
-
-        legacy_html = client.get("/legacy").get_data(as_text=True)
-        assert "TaskNya" in legacy_html
-        assert "api-secret-token" not in legacy_html
-        assert "dav-secret-pass" not in legacy_html
-        assert "mail-secret-pass" not in legacy_html
-        assert "feishu-secret" not in legacy_html
-
-        # 应用脱敏配置：占位符应恢复原值，其他修改生效
-        to_apply = copy.deepcopy(masked)
-        to_apply["monitor"]["project_name"] = "已应用任务"
-        to_apply["monitor"]["condition_mode"] = "and"
-        resp = client.post("/api/config/apply", json={"config": to_apply})
-        assert resp.status_code == 200
-        saved_default = yaml.safe_load(default_path.read_text(encoding="utf-8"))
-        assert saved_default["monitor"]["project_name"] == "已应用任务"
-        assert saved_default["monitor"]["condition_mode"] == "and"
-        assert saved_default["monitor"]["check_api_auth_token"] == "api-secret-token"
-        assert saved_default["monitor"]["webdav_password"] == "dav-secret-pass"
-        assert saved_default["webhook"]["url"] == "https://hook.example/feishu-secret"
-        assert (
-            saved_default["generic_webhook"]["headers"]["Authorization"]
-            == "Bearer header-secret"
-        )
-        assert saved_default["email"]["smtp_password"] == "mail-secret-pass"
-        assert saved_default["wecom"]["url"] == "https://wecom.example/key-secret"
-
-        # 保存命名配置不应修改 default.yaml
-        default_after_apply = default_path.read_bytes()
-        copy_config = copy.deepcopy(to_apply)
-        copy_config["monitor"]["project_name"] = "保存副本"
-        resp = client.post(
-            "/api/config/save",
-            json={"name": "legacy_copy", "config": copy_config},
-        )
-        assert resp.status_code == 200
-        filename = resp.get_json()["filename"]
-        assert default_path.read_bytes() == default_after_apply
-        saved_file = yaml.safe_load((config_dir / filename).read_text(encoding="utf-8"))
-        assert saved_file["monitor"]["project_name"] == "保存副本"
-        assert saved_file["monitor"]["check_api_auth_token"] == "api-secret-token"
-        assert saved_file["webhook"]["url"] == "https://hook.example/feishu-secret"
-
-        # 新密钥保存在命名配置中，加载时脱敏且不覆盖默认配置
-        new_secret_config = copy.deepcopy(copy_config)
-        new_secret_config["webhook"]["url"] = "https://hook.example/new-secret"
-        new_secret_config["email"]["smtp_password"] = "new-mail-secret"
-        resp = client.post(
-            "/api/config/save",
-            json={"name": "new_secret", "config": new_secret_config},
-        )
-        assert resp.status_code == 200
-        new_filename = resp.get_json()["filename"]
-        assert default_path.read_bytes() == default_after_apply
-
-        resp = client.get("/api/config/load/{}".format(new_filename))
-        assert resp.status_code == 200
-        loaded = resp.get_json()["config"]
-        assert loaded["webhook"]["url"] == MASK_VALUE
-        assert loaded["email"]["smtp_password"] == MASK_VALUE
-        assert "new-secret" not in json.dumps(loaded, ensure_ascii=False)
-        assert default_path.read_bytes() == default_after_apply
-
-        # 带来源提交时恢复该来源配置中的新密钥
-        resp = client.post(
-            "/api/config/apply",
-            json={"config": loaded, "source": new_filename},
-        )
-        assert resp.status_code == 200
-        applied = yaml.safe_load(default_path.read_text(encoding="utf-8"))
-        assert applied["webhook"]["url"] == "https://hook.example/new-secret"
-        assert applied["email"]["smtp_password"] == "new-mail-secret"
-
-        # 模板加载脱敏且不修改 default.yaml
-        _write_yaml(
-            config_dir / "templates" / "tpl.yaml",
-            {
-                "monitor": {
-                    "project_name": "模板任务",
-                    "check_api_auth_token": "tpl-secret",
-                },
-                "webhook": {"url": "https://template.example/secret"},
-            },
-        )
-        default_now = default_path.read_bytes()
-        resp = client.get("/api/template/load/tpl.yaml")
-        assert resp.status_code == 200
-        tpl = resp.get_json()["config"]
-        assert tpl["monitor"]["project_name"] == "模板任务"
-        assert tpl["monitor"]["check_api_auth_token"] == MASK_VALUE
-        assert tpl["webhook"]["url"] == MASK_VALUE
-        assert "tpl-secret" not in json.dumps(tpl, ensure_ascii=False)
-        assert default_path.read_bytes() == default_now
-
-        # 路径穿越被拒绝
-        assert client.get("/api/template/load/../default.yaml").status_code in (400, 404)
-        assert client.get("/api/config/load/../default.yaml").status_code in (400, 404)
-
-        # 非法配置拒绝且不修改默认配置
-        invalid_configs = [
-            {"monitor": {"condition_mode": "xor"}},
-            {"monitor": {"check_directory_source": "s3"}},
-            {"monitor": {"check_file_enabled": "maybe"}},
-            {"monitor": {"check_interval": "not-a-number"}},
-            {"monitor": {"check_interval": 0}},
-            {"monitor": {"timeout": -5}},
-            {"monitor": {"check_api_port": 70000}},
-            {"generic_webhook": {"style": "html"}},
-            {"generic_webhook": {"max_items": 0}},
-            {"generic_webhook": {"retry_count": 9}},
-            {"email": {"smtp_port": 70000}},
-        ]
-        before_invalid = default_path.read_bytes()
-        for bad_config in invalid_configs:
-            resp = client.post("/api/config/apply", json={"config": bad_config})
-            assert resp.status_code == 400, bad_config
-        assert default_path.read_bytes() == before_invalid
 
 
 def test_config_merge_validation_normalization():
@@ -656,9 +418,9 @@ def test_config_merge_validation_normalization():
     assert bad == bad_snapshot
 
 
-def test_app_registers_tasks_preview_and_legacy_routes(tmp_path, monkeypatch):
+def test_app_registers_tasks_preview_and_trigger_routes(tmp_path, monkeypatch):
     application, _, _ = _create_temp_app(tmp_path, monkeypatch, PRIVATE_DEFAULT_CONFIG)
-    rules = {rule.rule: rule for rule in application.url_map.iter_rules()}
+    rules = {rule.rule for rule in application.url_map.iter_rules()}
     assert "/api/tasks" in rules
     assert "/api/tasks/<task_id>" in rules
     assert "/api/tasks/<task_id>/draft" in rules
@@ -667,85 +429,39 @@ def test_app_registers_tasks_preview_and_legacy_routes(tmp_path, monkeypatch):
     assert "/api/tasks/<task_id>/trigger" in rules
     assert "/api/tasks/<task_id>/history" in rules
     assert "/api/tasks/preview" in rules
+    assert "/api/trigger" in rules
+    assert "/api/test-notification/<channel>" in rules
+    assert "/legacy" not in rules
+    assert "/ws" not in rules
+    assert not any(rule.startswith("/api/config") for rule in rules)
+    assert not any(rule.startswith("/api/monitor") for rule in rules)
     assert "tasks" in application.blueprints
     assert "preview" in application.blueprints
-    assert "config" in application.blueprints
-    assert "monitor" in application.blueprints
     assert "trigger" in application.blueprints
+    assert "config" not in application.blueprints
+    assert "monitor" not in application.blueprints
+
+    root = Path(__file__).resolve().parent.parent
+    for removed in (
+        "app/templates/index.html",
+        "app/static/js/main.js",
+        "app/static/css/style.css",
+        "app/static/css/themes.css",
+        "app/static/js/theme.js",
+        "app/routes/config_routes.py",
+        "app/websocket",
+    ):
+        assert not (root / removed).exists()
 
     with application.test_client() as client:
         home = client.get("/")
         assert home.status_code == 200
         home_html = home.get_data(as_text=True)
         assert "TaskNya" in home_html
-        if (Path(__file__).resolve().parent.parent / "app" / "templates" / "tasks.html").exists():
-            assert "任务控制台" in home_html
-        legacy = client.get("/legacy")
-        assert legacy.status_code == 200
-        assert "配置管理" in legacy.get_data(as_text=True)
-
-        # 新任务服务活动时拒绝启动旧版默认监控
-        application.monitor_state.set_conflict_checker(lambda: True)
-        resp = client.post("/api/monitor/start")
-        assert resp.status_code == 409
-        assert "新任务服务" in resp.get_json()["message"]
-        assert application.monitor_state.is_running() is False
-
-
-def test_js_assets_support_wss_and_json_type_preservation(tmp_path, monkeypatch):
-    root = Path(__file__).resolve().parent.parent
-    main_js = (root / "app" / "static" / "js" / "main.js").read_text(encoding="utf-8")
-    assert "wss://" in main_js
-    assert "window.location.protocol === 'https:'" in main_js
-    index_html = (root / "app" / "templates" / "index.html").read_text(encoding="utf-8")
-    assert "json-field-row" in index_html
-    assert "parseJsonFieldValue" in index_html
-    assert "dataset.valueType" in index_html
-
-    node = shutil.which("node")
-    if not node:
-        pytest.skip("未安装 node，跳过 JS 类型回归")
-
-    application, _, _ = _create_temp_app(tmp_path, monkeypatch, PRIVATE_DEFAULT_CONFIG)
-    with application.test_client() as client:
-        html = client.get("/legacy").get_data(as_text=True)
-    scripts = re.findall(r"<script(?![^>]*\bsrc=)[^>]*>(.*?)</script>", html, re.S)
-    assert len(scripts) >= 1
-
-    stub = r"""
-const __rows = [
-  {dataset:{valueType:'string'}, querySelectorAll:()=>[{value:'project_name'},{value:'任务 A'}]},
-  {dataset:{valueType:'number'}, querySelectorAll:()=>[{value:'max_items'},{value:'10'}]},
-  {dataset:{valueType:'boolean'}, querySelectorAll:()=>[{value:'ok'},{value:'true'}]},
-  {dataset:{valueType:'null'}, querySelectorAll:()=>[{value:'none'},{value:'null'}]},
-  {dataset:{valueType:'json'}, querySelectorAll:()=>[{value:'nested'},{value:'{"a":1}'}]}
-];
-globalThis.document = {
-  addEventListener: ()=>{},
-  getElementById: ()=>null,
-  querySelector: ()=>null,
-  querySelectorAll: (sel)=> sel.includes('jsonFieldRows') ? __rows : []
-};
-"""
-    harness = r"""
-const parsed = JSON.parse(buildJsonFromFields());
-console.log(JSON.stringify(parsed));
-"""
-    result = subprocess.run(
-        [node, "-e", stub + "\n" + scripts[0] + "\n" + harness],
-        capture_output=True,
-        text=True,
-        timeout=10,
-    )
-    assert result.returncode == 0, result.stderr
-    parsed = json.loads(result.stdout.strip().splitlines()[-1])
-    assert parsed == {
-        "project_name": "任务 A",
-        "max_items": 10,
-        "ok": True,
-        "none": None,
-        "nested": {"a": 1},
-    }
-    assert isinstance(parsed["max_items"], int)
-    assert isinstance(parsed["ok"], bool)
-    assert isinstance(parsed["nested"], dict)
+        assert "任务控制台" in home_html
+        assert "旧版控制台" not in home_html
+        assert "/legacy" not in home_html
+        assert client.get("/legacy").status_code == 404
+        assert client.get("/api/config").status_code == 404
+        assert client.get("/api/monitor/status").status_code == 404
+        assert client.get("/static/js/main.js").status_code == 404

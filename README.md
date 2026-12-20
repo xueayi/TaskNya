@@ -6,7 +6,6 @@
 
 ![Python](https://img.shields.io/badge/Python-3.12%2B-3776AB?style=flat-square&logo=python&logoColor=white) 
 ![Flask](https://img.shields.io/badge/Flask-3.0%2B-000000?style=flat-square&logo=flask&logoColor=white)
-![WebSocket](https://img.shields.io/badge/WebSocket-Enabled-F5DE19?style=flat-square)
 ![License](https://img.shields.io/badge/License-MIT-green.svg?style=flat-square) 
 ![Status](https://img.shields.io/badge/Status-Active-brightgreen.svg?style=flat-square)
 
@@ -37,10 +36,10 @@
 - [x] **多文件感知 (目录监控)**：实时监控整个目录的文件变动（新增、删除、修改），支持二次确认逻辑以确保文件写入完整，并可根据文件名提供智能操作建议。
 - [x] **通知渠道**：飞书机器人、企业微信群机器人、邮件（SMTP）、通用 Webhook、QQ（通过 Astrbot 插件）  
 - [x] **自定义文本**：飞书/企业微信/邮件支持 `template`（完全替换）与 `append`（追加）两种模式，支持 `${var}` 内联变量。
-- [x] **通用 Webhook JSON 编辑器**：支持字段编辑器 / 原始 JSON 双模式，支持实时预览。
+- [x] **通用 Webhook 编辑器**：支持字段编辑器 / 原始 JSON 双模式，支持通知预览与渠道测试。
 - [x] **时间配置解析**：`check_interval`、`logprint`、二次确认延迟等支持 `60`、`5m`、`1h30m` 格式。
 - [x] **版本号动态化**：Web 页面版本号由根目录 `VERSION` 文件提供，发布流程自动更新。
-- [x] **Web 管理后台**：提供实时配置、日志查看、任务控制等图形化操作。
+- [x] **多任务控制台**：提供任务创建、编辑、草稿、启动停止、通知预览与历史记录等图形化操作，并自动迁移旧版默认配置。
 - [x] **Docker 支持**：提供官方 Dockerfile 与 Compose 配置，支持一键部署。
 - [x] **跨平台适配**：支持 Windows / Linux / macOS。
 - [x] **HTTP/API 检测**：支持主动 HTTP 轮询和被动 API 触发端口。
@@ -59,7 +58,10 @@
 
 ```bash
 docker pull xueayis/tasknya:latest
-docker run -d -p 9870:9870 -v $(pwd)/logs:/app/logs xueayis/tasknya:latest
+docker run -d -p 9870:9870 \
+  -v $(pwd)/data:/app/data \
+  -v $(pwd)/logs:/app/logs \
+  xueayis/tasknya:latest
 ```
 
 或使用 Docker Compose：
@@ -73,12 +75,14 @@ services:
     ports:
       - "9870:9870"
     volumes:
-      - ./configs:/app/configs      # 配置文件持久化
+      - ./data:/app/data             # 任务、草稿与历史数据持久化
+      - ./configs:/app/configs       # 可选：挂载旧版 default.yaml 以触发首次迁移
       - ./logs:/app/logs             # 日志持久化
       - ./monitor_targets:/app/monitor_targets  # 监控目标文件
     environment:
       - TASKNYA_HOST=0.0.0.0
       - TASKNYA_PORT=9870
+      - TASKNYA_DATA_DIR=/app/data
     restart: unless-stopped
 ```
 
@@ -127,6 +131,7 @@ bash run_monitor.sh --port 8080                   # 指定 API 触发端口
 - 多平台通知配置：[`docs/notification_setup.md`](docs/notification_setup.md)
 - 内联变量参考：[`docs/inline_variables.md`](docs/inline_variables.md)
 - CLI 使用指南：[`docs/cli_usage.md`](docs/cli_usage.md)
+- 多任务升级与旧配置迁移：[`docs/task-upgrade.md`](docs/task-upgrade.md)
 
 ---
 
@@ -138,9 +143,9 @@ bash run_monitor.sh --port 8080                   # 指定 API 触发端口
    - 无NVIDIA显卡时此功能会自动禁用
 
 2. **Web 界面使用**
-   - 配置修改后需点击"应用当前配置"才会生效
-   - 可以保存多个配置方案，方便切换
-   - 日志面板实时显示监控状态
+   - 在任务控制台创建和管理独立任务，编辑内容自动保存为草稿，点击“保存并应用”后生效
+   - 每个任务可独立启动、停止，并查看通知预览、投递历史与运行状态
+   - 旧版控制台 `/legacy` 已移除，请统一使用任务控制台
 
 3. **文件路径**
    - 配置文件中的路径都相对于项目根目录
@@ -152,13 +157,13 @@ bash run_monitor.sh --port 8080                   # 指定 API 触发端口
    - 目录/文件二次确认延迟支持 `30s`、`2m` 等时间格式
 
 5. **日志文件**
-   - `webui.log`: 记录 Web 界面的操作日志
+   - `webui.log`: 记录 Web 服务与任务控制台操作日志
    - 日志文件会自动创建在 `logs` 目录下
 
 6. **配置文件**
-   - 默认配置保存在 `configs/default.yaml`
-   - 自定义配置保存在 `configs` 目录下
-   - 支持通过Web界面管理配置
+   - 首次启动时会将旧版 `configs/default.yaml` 自动迁移为 `default` 任务（只执行一次）
+   - 任务、草稿、配置版本与历史记录保存在 `TASKNYA_DATA_DIR`（默认 `data/tasks.db`）
+   - 升级时请保留 `data/`，旧版 `configs/default.yaml` 不会被迁移修改
    - 版本号来自根目录 `VERSION`
 
 ---

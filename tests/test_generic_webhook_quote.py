@@ -530,10 +530,8 @@ class TestIncludeAnimeQuotePreview:
 
 def test_ui_contains_include_anime_quote_control_and_default():
     root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-    index_html = open(os.path.join(root, "app", "templates", "index.html"), encoding="utf-8").read()
     tasks_form = open(os.path.join(root, "app", "static", "js", "tasks-form.js"), encoding="utf-8").read()
     tasks_html = open(os.path.join(root, "app", "templates", "tasks.html"), encoding="utf-8").read()
-    assert 'name="generic_webhook.include_anime_quote"' in index_html
     assert "generic_webhook.include_anime_quote" in tasks_form
     assert "include_anime_quote: true" in tasks_form
     assert "显示名言" in tasks_form

@@ -904,6 +904,7 @@ class _WebDAVState:
         self.tree = {"": {"is_dir": True, "size": 0, "mtime": 1700000000.0, "etag": '"root"'}}
         self.changes = []
         self.sync_supported = True
+        self.report_status = None
         self.fail_status = None
         self.username = "davuser"
         self.password = "davpass"
@@ -1067,6 +1068,8 @@ class _WebDAVState:
                     xml = self._multistatus(items)
                 return _FakeResponse(207, xml.encode("utf-8"))
 
+            if self.report_status:
+                return _FakeResponse(self.report_status)
             if not self.sync_supported:
                 return _FakeResponse(501)
             if self.sync_supported == "invalid-token":
@@ -1247,6 +1250,83 @@ class TestWebDAVSource:
         assert triggered is True
         assert "dir05/new.txt" in report
         assert monitor._index.meta_get("webdav_sync_token") is None
+
+    def test_sync_collection_415_falls_back_to_propfind_and_stops_reporting(
+        self, webdav_server, data_dir
+    ):
+        state = webdav_server
+        state.add("a.txt", b"a")
+        state.add("sub/b.txt", b"bb")
+        state.report_status = 415
+        monitor = DirectoryMonitor(self._config(state, task_id="dav-415"))
+
+        triggered, method, _ = monitor.check()
+        assert (triggered, method) == (False, "初始化中")
+        assert monitor.status == "running"
+        assert monitor.scanned_count == 2
+        assert set(monitor._index.all_entries()) == {"a.txt", "sub/b.txt"}
+        assert monitor._index.meta_get("webdav_sync_token") is None
+        assert state.requests[0]["method"] == "REPORT"
+        assert all(req["method"] == "PROPFIND" for req in state.requests[1:])
+        assert sum(req["method"] == "REPORT" for req in state.requests) == 1
+
+        state.add("sub/c.txt", b"ccc")
+        triggered, _, report = monitor.check()
+        assert triggered is True
+        assert "sub/c.txt" in report
+        assert sum(req["method"] == "REPORT" for req in state.requests) == 1
+
+    def test_sync_collection_415_with_existing_token_clears_token_and_stops_reporting(
+        self, webdav_server, data_dir
+    ):
+        state = webdav_server
+        state.add("a.txt", b"a")
+        monitor = DirectoryMonitor(self._config(state, task_id="dav-415-token"))
+        monitor.check()
+        old_token = monitor._index.meta_get("webdav_sync_token")
+        assert old_token and old_token.startswith("t")
+
+        state.report_status = 415
+        state.add("b.txt", b"b")
+        triggered, method, report = monitor.check()
+        assert triggered is True
+        assert method == "目录变化检测"
+        assert "b.txt" in report
+        assert monitor._index.meta_get("webdav_sync_token") is None
+        assert state.requests[-1]["method"] == "PROPFIND"
+        report_requests = [req for req in state.requests if req["method"] == "REPORT"]
+        assert len(report_requests) == 2
+        assert old_token in report_requests[-1]["body"]
+
+        state.add("c.txt", b"c")
+        triggered, _, report = monitor.check()
+        assert triggered is True
+        assert "c.txt" in report
+        assert sum(req["method"] == "REPORT" for req in state.requests) == 2
+        assert monitor._index.meta_get("webdav_sync_token") is None
+
+    def test_sync_collection_auth_failure_does_not_fall_back(
+        self, webdav_server, data_dir
+    ):
+        state = webdav_server
+        state.add("a.txt", b"a")
+        state.report_status = 401
+        monitor = DirectoryMonitor(self._config(state, task_id="dav-401"))
+
+        triggered, method, _ = monitor.check()
+        assert triggered is False
+        assert method == "连接失败"
+        assert monitor.status == "error"
+        assert monitor._index.entry_count() == 0
+        assert state.requests
+        assert all(req["method"] == "REPORT" for req in state.requests)
+
+        state.report_status = None
+        triggered, method, _ = monitor.check()
+        assert triggered is False
+        assert method == "初始化中"
+        assert monitor.status == "running"
+        assert set(monitor._index.all_entries()) == {"a.txt"}
 
     def test_webdav_error_does_not_delete_and_recovers_silently(
         self, webdav_server, data_dir

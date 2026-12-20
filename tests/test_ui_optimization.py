@@ -144,7 +144,7 @@ class TestConfigSyncLogic(unittest.TestCase):
             'smtp_server': 'smtp.example.com',
         }
         
-        # 同步逻辑(模拟main.js中的代码)
+        # 同步逻辑（模拟前端表单配置同步）
         for key in webhook_config:
             if key.startswith('include_'):
                 email_config[key] = webhook_config[key]

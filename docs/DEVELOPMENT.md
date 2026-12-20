@@ -27,9 +27,9 @@
 **TaskNya** 采用模块化设计，旨在提供一个可扩展的实时任务监控框架。核心逻辑（`core/`）与展现层（`app/` / `main.py`）解耦。
 
 ### 技术栈
-- **后端**: Python 3.12, Flask, Flask-Sock (WebSocket)
+- **后端**: Python 3.12, Flask
 - **核心**: 抽象基类 (ABC), YAML 配置管理
-- **前端**: Vanilla JS, Bootstrap 5, BiIcons
+- **前端**: 原生 JavaScript / CSS（任务控制台）
 - **通知**: `WeComNotifier` 为企业微信群机器人通知器；`MessageBuilder` 提供统一的变量替换入口（`replace_variables` / `build_context`），供各渠道复用。
 - **配置校验**: 时间类字段在验证链路中通过 `parse_time_to_seconds` 解析，支持 `1h30m` 等人性化时长写法（与纯秒数兼容）。
 
@@ -87,7 +87,6 @@ TaskNya/
 │   └── utils/           # 通用工具（GPU 接口、日志配置）
 ├── app/                 # Web UI 后端（Flask）
 │   ├── routes/          # REST API 路由
-│   ├── websocket/       # WebSocket 实时推送逻辑
 │   ├── static/          # 前端 JS/CSS
 │   └── templates/       # HTML 模板
 ├── docs/
@@ -184,11 +183,9 @@ sequenceDiagram
 
 当你添加了新的监控字段，需要让用户能在网页上配置：
 
-1.  **修改 HTML**：在 `app/templates/index.html` 中添加对应的表单项。注意 `name` 属性需遵循 `section.field` 格式（如 `monitor.check_cpu_enabled`）。
-2.  **修改 JS 采集逻辑**：在 `app/static/js/main.js` 的 `collectFormData` 函数中处理新类型的数据。
-    - 如果是数值，确保使用了 `parseFloat` 或 `parseInt`。
-    - 如果是复选框，确保处理了布尔值转换。
-3.  **配置合并**：后端 `api/config/apply` 会自动处理收到的 JSON 并与默认值合并。
+1.  **修改表单渲染**：在 `app/static/js/tasks-form.js` 中添加对应的表单项。
+2.  **更新默认值与校验**：在 `core/task_config.py` 与 `core/config/defaults.py` 中补齐默认字段与校验规则。
+3.  **保存与预览**：任务通过 `/api/tasks/<task_id>` 保存并应用配置，通过 `/api/tasks/preview` 生成通知预览。
 
 ---
 
@@ -217,8 +214,7 @@ sequenceDiagram
     - 运行 `python webui.py --debug`。这会开启 Flask 的热重载和详细日志。
     - 查看 `logs/monitor.log` 获取监控核心的详细轨迹。
 - **前端调试**：
-    - 使用浏览器 `F12` 查看 Network 选项卡，确保 `/api/config/apply` 发送的内容符合预期。
-    - 查看 Console 了解 WebSocket (`/ws`) 的连接状态。
+    - 使用浏览器 `F12` 查看 Network 选项卡，确认 `/api/tasks/*` 与 `/api/tasks/preview` 的请求和响应符合预期。
 
 ---
 

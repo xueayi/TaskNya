@@ -1480,6 +1480,8 @@ class WebDAVFileSource:
             raise SourceError("WebDAV认证失败", status_code=status)
         if status == 403 and b"valid-sync-token" in (response.content or b""):
             raise _SyncTokenInvalid("sync-token已失效", status_code=status)
+        if status == 415:
+            raise _SyncUnsupported("服务器不支持sync-collection", status_code=status)
         if status in (400, 403, 404, 405, 409, 412, 422, 501, 507):
             if token is not None and status in (400, 403, 404, 409, 412, 422, 507):
                 raise _SyncTokenInvalid("sync-token已失效", status_code=status)
@@ -1507,6 +1509,10 @@ class WebDAVFileSource:
             except _SyncUnsupported:
                 self._sync_available = False
                 logger.info("WebDAV服务器不支持sync-collection，回退PROPFIND")
+                result = self._scan_propfind(on_progress=on_progress)
+                if token:
+                    result.token_invalid = True
+                return result
             except _SyncTokenInvalid:
                 logger.info("WebDAV sync-token失效，回退完整PROPFIND")
                 result = self._scan_propfind(on_progress=on_progress)

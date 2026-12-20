@@ -10,12 +10,11 @@
 ## 目录
 
 - [Web REST API](#1-web-rest-api)
-    - [配置管理](#11-配置管理)
-    - [监控控制](#12-监控控制)
+    - [任务控制台](#11-任务控制台)
+    - [通知测试](#12-通知测试)
     - [手动触发通知](#13-手动触发通知)
-- [WebSocket 实时推送](#2-websocket-接口)
-- [CLI 被动触发 API](#3-cli-被动触发-api)
-- [核心类接口 (Python)](#4-核心模块接口)
+- [CLI 被动触发 API](#2-cli-被动触发-api)
+- [核心类接口 (Python)](#3-核心模块接口)
 
 ---
 
@@ -23,88 +22,38 @@
 
 基础 URL: `http://<host>:9870/api`
 
-### 1.1 配置管理
+### 1.1 任务控制台
 
-#### `GET /api/config`
+任务控制台通过 `/api/tasks` 系列接口管理独立任务：
 
-获取后端当前的完整配置字典。
+- `GET /api/tasks`：列出任务
+- `POST /api/tasks`：创建任务
+- `GET /api/tasks/<task_id>`：获取任务详情
+- `PUT /api/tasks/<task_id>`：保存并应用任务配置
+- `PUT /api/tasks/<task_id>/draft`：保存草稿
+- `POST /api/tasks/<task_id>/start` / `stop`：启动或停止任务
+- `POST /api/tasks/<task_id>/trigger`：触发指定任务的 API 通知
+- `GET /api/tasks/<task_id>/history`：查询投递与触发历史
+- `DELETE /api/tasks/<task_id>`：删除任务
+- `POST /api/tasks/preview`：使用模拟文件事件渲染通知预览，不联网
 
-**响应示例:**
-
-```json
-{"status": "success", "config": {"monitor": {...}, "webhook": {...}, ...}}
-```
-
-#### `POST /api/config/apply`
-
-实时应用传入的配置（写入 `default.yaml`）。
-
-**请求体:**
-
-```json
-{"config": {"monitor": {...}, "webhook": {...}, ...}}
-```
-
-#### `GET /api/configs`
-
-列出 `configs/` 目录下所有 `.yaml` 文件名。
-
-**响应示例:**
-
-```json
-["default.yaml", "my_project.yaml"]
-```
-
-#### `POST /api/config/save`
-
-将配置持久化到指定文件。
-
-**请求体:**
-
-```json
-{"name": "config_name", "config": {"monitor": {...}, ...}}
-```
-
-#### `GET /api/config/load/<filename>`
-
-从指定文件加载配置并返回。
-
-**响应示例:**
-
-```json
-{"status": "success", "config": {...}}
-```
-
-#### `DELETE /api/config/delete/<filename>`
-
-删除指定配置文件（`default.yaml` 除外）。
+旧版控制台独占接口 `/api/config/*`、`/api/monitor/*` 与 `/ws` 已移除。
 
 ---
 
-### 1.2 监控控制
+### 1.2 通知测试
 
-#### `POST /api/monitor/start`
+#### `POST /api/test-notification/<channel>`
 
-启动监控后台任务。
+使用请求体中的配置测试指定通知渠道，无需先启用渠道。
 
-**响应示例:**
+- `channel`: `webhook` / `generic_webhook` / `email` / `wecom`
+- 请求体: `{"config": {...完整配置...}}`
 
-```json
-{"status": "success", "message": "监控已启动"}
-```
-
-#### `POST /api/monitor/stop`
-
-停止当前的监控任务。
-
-#### `GET /api/monitor/status`
-
-获取当前监控器的运行状态。
-
-**响应示例:**
+响应示例：
 
 ```json
-{"status": "running", "running": true}
+{"status": "success", "message": "飞书 Webhook测试发送成功"}
 ```
 
 ---
@@ -113,10 +62,10 @@
 
 #### `POST /api/trigger`
 
-跳过检测流程，直接向所有已启用的通知渠道发送通知。适用于 Web UI 手动触发或外部系统集成。
+跳过检测流程，直接向所有已启用的通知渠道发送通知，适用于外部系统集成。
 
-> Web UI 和 CLI 模式使用统一路径 `/api/trigger`，请求体和认证方式完全相同。
-> Web UI 模式下随服务自动可用；CLI 模式需在配置中启用 `check_api_enabled`。
+> CLI 模式使用相同路径 `/api/trigger`，请求体和认证方式完全相同。
+> Web 服务模式下随服务自动可用；CLI 模式需在配置中启用 `check_api_enabled`。
 
 **请求头（可选）:**
 
@@ -168,26 +117,7 @@ curl -X POST http://localhost:9870/api/trigger \
   -d '{"message": "手动测试", "project_name": "MyProject"}'
 ```
 
----
-
-## 2. WebSocket 接口
-
-用于前端实时获取监控日志和状态变更。
-
-- **Endpoint**: `ws://<host>:9870/ws`
-- **消息格式**: JSON
-
-### 2.1 推送消息类型
-
-| 类型 | 示例 | 场景 |
-| :--- | :--- | :--- |
-| `log` | `{"type": "log", "message": "..."}` | 监控进度/检测日志 |
-| `status` | `{"type": "status", "data": {"status": "running"}}` | 任务起止状态同步 |
-| `ping` | `{"type": "ping"}` | 心跳保活 |
-
----
-
-## 3. CLI 被动触发 API
+## 2. CLI 被动触发 API
 
 当配置中启用 `check_api_enabled` 后，CLI 模式（`main.py`）会在指定端口启动轻量 HTTP 服务，接收外部请求直接触发通知。
 
@@ -198,7 +128,7 @@ curl -X POST http://localhost:9870/api/trigger \
 
 #### `POST /api/trigger`
 
-请求格式与 [1.3 手动触发通知](#13-手动触发通知) 完全相同。
+请求格式与 [手动触发通知](#13-手动触发通知) 完全相同。
 
 **响应:**
 
@@ -238,11 +168,11 @@ curl http://localhost:9870/api/health
 
 ---
 
-## 4. 核心模块接口
+## 3. 核心模块接口
 
 如果你希望将 TaskNya 作为库集成到自己的脚本中，可以调用以下核心类。
 
-### 4.1 `MonitorManager`
+### 3.1 `MonitorManager`
 
 监控逻辑的聚合者，负责按需调用各监控器并返回检测结果。
 
@@ -263,7 +193,7 @@ triggered, method, detail = manager.check()
 | `DirectoryMonitor` | `check_directory_*` | 目录文件变化检测 |
 | `HttpMonitor` | `check_http_*` | HTTP 轮询检测 |
 
-### 4.2 `ApiTriggerServer`
+### 3.2 `ApiTriggerServer`
 
 CLI 模式下的被动触发 HTTP 服务。
 
@@ -280,7 +210,7 @@ server.start()
 server.stop()
 ```
 
-### 4.3 `ConfigManager`
+### 3.3 `ConfigManager`
 
 配置系统门面，支持加载、保存、合并与校验。
 
@@ -292,7 +222,7 @@ config = manager.load_config()
 full_config = manager.merge_config(user_data, DEFAULT_CONFIG)
 ```
 
-### 4.4 通知器
+### 3.4 通知器
 
 所有通知器继承相同接口，通过 `.send(training_info)` 发送通知。
 
@@ -313,7 +243,7 @@ if notifier.enabled:
 
 ---
 
-## 5. 响应规范
+## 4. 响应规范
 
 所有 Web REST API 均返回标准 JSON 结构：
 

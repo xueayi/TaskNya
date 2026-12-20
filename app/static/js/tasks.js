@@ -73,6 +73,12 @@
             seq: 0,
             forTaskId: null
         },
+        testNotify: {
+            busy: false,
+            confirming: false,
+            channel: null,
+            taskId: null
+        },
         previewTimer: null,
         sidebarSignature: '',
         pollTimer: null,
@@ -568,7 +574,6 @@
         var meta = U.statusMeta(status);
         var name = displayTaskName(task) ||
             (task.config && task.config.monitor && task.config.monitor.project_name) || '未命名任务';
-        var version = task.version;
         var hasDraft = taskHasDraft(withPendingDraftName(task));
         var metaParts = ['<span>' + escapeHtml(meta.label) + '</span>'];
         if (task.pending_count !== null && task.pending_count !== undefined) {
@@ -594,9 +599,6 @@
             '<span class="task-item-meta">' + metaParts.join('') + '</span>' +
             errorHtml +
             '</span>' +
-            '<span class="task-item-side">' +
-            (version !== undefined && version !== null ? '<span class="version-pill">v' + escapeHtml(version) + '</span>' : '') +
-            '</span>' +
             '</button>'
         );
     }
@@ -620,7 +622,7 @@
             loadError: state.loadError,
             tasks: tasks.map(function (task) {
                 return [taskKey(task), displayTaskName(task), task.name, task.status, task.pending_count,
-                    task.scanned_count, task.error, task.version, taskHasDraft(withPendingDraftName(task))];
+                    task.scanned_count, task.error, taskHasDraft(withPendingDraftName(task))];
             })
         });
         if (!force && signature === state.sidebarSignature && list.children.length) return;
@@ -921,6 +923,7 @@
         });
         var form = byId('taskForm');
         if (form) F.syncUI(form);
+        updateTestNotifyUI();
 
         footer.innerHTML =
             '<div class="detail-footer-inner">' +
@@ -1017,9 +1020,6 @@
             '<span class="status-pill tone-' + meta.tone + '">' +
             '<span class="status-dot' + (meta.pulsing ? ' is-pulsing' : '') + '"></span>' +
             escapeHtml(meta.label) + '</span>' +
-            (task.version !== undefined && task.version !== null
-                ? '<span class="meta-pill">已应用版本 v' + escapeHtml(task.version) + '</span>'
-                : '') +
             (draftVisible ? '<span class="draft-pill">草稿未应用</span>' : '');
         setInnerHtmlIfChanged(eyebrow, eyebrowHtml);
         var formName = currentFormName();
@@ -1127,12 +1127,11 @@
             );
         }
         if (state.serverChangedWhileEditing) {
-            var latest = task.version !== undefined && task.version !== null ? '（服务器版本 v' + task.version + '）' : '';
             parts.push(
                 '<div class="alert-banner warning tone-warning" role="status">' +
                 '<span class="alert-banner-icon">' + icon('info', 17) + '</span>' +
                 '<div class="alert-banner-body"><div class="alert-banner-title">服务器配置已更新</div>' +
-                '<div class="alert-banner-text">服务器上的配置已更新' + escapeHtml(latest) +
+                '<div class="alert-banner-text">服务器上的配置已更新' +
                 '，当前编辑尚未被覆盖。可先保存你的草稿，再选择载入最新配置。</div></div>' +
                 '<button type="button" class="btn btn-secondary btn-sm alert-banner-action" data-action="reload-server">载入最新</button>' +
                 '</div>'
@@ -2045,19 +2044,19 @@
         } else if (!preview.content) {
             html =
                 '<div class="preview-placeholder">' + icon('eye', 22) +
-                '<p>点击“生成预览”查看当前配置生成的通知内容</p></div>';
+                '<p>选择样式或编辑配置后自动生成预览</p></div>';
         } else if (preview.style === 'markdown' && !preview.raw) {
             html =
                 '<div class="qq-bubble">' +
                 '<div class="qq-bubble-head"><span class="qq-avatar">TN</span>' +
-                '<div class="qq-bubble-meta"><strong>TaskNya</strong><span>Markdown 通知预览</span></div></div>' +
+                '<div class="qq-bubble-meta"><strong>TaskNya</strong><span>官方 Bot · Markdown 预览</span></div></div>' +
                 '<div class="qq-content md-body">' + U.renderMarkdown(preview.content) + '</div>' +
                 '</div>';
         } else if (preview.style === 'text') {
             html =
                 '<div class="qq-bubble">' +
                 '<div class="qq-bubble-head"><span class="qq-avatar">TN</span>' +
-                '<div class="qq-bubble-meta"><strong>TaskNya</strong><span>简洁文本通知预览</span></div></div>' +
+                '<div class="qq-bubble-meta"><strong>TaskNya</strong><span>普通用户 · 简洁文本预览</span></div></div>' +
                 '<div class="qq-content qq-text">' + escapeHtml(preview.content) + '</div>' +
                 '</div>';
         } else {
@@ -2138,15 +2137,20 @@
 
     function handleStyleChanged() {
         var style = getFormStyle();
-        state.preview.seq += 1;
-        state.preview.loading = false;
+        clearTimeout(state.previewTimer);
+        state.previewTimer = null;
         state.preview.error = '';
-        state.preview.content = '';
         state.preview.style = style;
         state.preview.raw = false;
         updatePreviewMetaUI(style);
-        renderPreview();
-        if (state.tab === 'notify') schedulePreview(220);
+        if (state.tab === 'notify') {
+            generatePreview({ manual: false });
+        } else {
+            state.preview.seq += 1;
+            state.preview.loading = false;
+            state.preview.content = '';
+            renderPreview();
+        }
     }
 
     function copyPreview() {
@@ -2162,6 +2166,103 @@
         if (state.preview.style !== 'markdown') return;
         state.preview.raw = !state.preview.raw;
         renderPreview();
+    }
+
+    function getTestNotifyButtons() {
+        return Array.prototype.slice.call(
+            document.querySelectorAll('#previewPanel [data-action="test-notification"]')
+        );
+    }
+
+    function updateTestNotifyUI() {
+        var busy = state.testNotify.busy || state.testNotify.confirming;
+        getTestNotifyButtons().forEach(function (button) {
+            var active = busy && state.testNotify.channel === button.dataset.channel;
+            button.disabled = busy;
+            button.classList.toggle('is-loading', state.testNotify.busy && active);
+            if (state.testNotify.busy && active) {
+                button.setAttribute('aria-busy', 'true');
+            } else {
+                button.removeAttribute('aria-busy');
+            }
+        });
+    }
+
+    function setTestNotifyStatus(message, tone, taskId) {
+        if (taskId && state.selectedId !== taskId) return;
+        var status = byId('testNotifyStatus');
+        if (!status) return;
+        status.textContent = message || '';
+        status.hidden = !message;
+        status.className = 'preview-test-status' + (tone ? ' is-' + tone : '');
+    }
+
+    async function testNotification(channel) {
+        if (!channel || !state.selectedId) return;
+        if (state.testNotify.busy || state.testNotify.confirming) return;
+        var taskId = state.selectedId;
+        var label = channel;
+        var button = document.querySelector('#previewPanel [data-action="test-notification"][data-channel="' + channel + '"]');
+        if (button && button.dataset.channelLabel) label = button.dataset.channelLabel;
+        state.testNotify.confirming = true;
+        state.testNotify.channel = channel;
+        state.testNotify.taskId = taskId;
+        updateTestNotifyUI();
+        var confirmed = false;
+        try {
+            confirmed = await U.confirmModal({
+                title: '测试推送 · ' + label,
+                subtitle: '真实发送当前表单，不保存、不触发监控',
+                icon: 'send',
+                tone: 'blue',
+                danger: false,
+                message: '将真实发送当前表单到「' + label + '」渠道（包含尚未保存的修改）。',
+                details: '本次仅发送一条测试消息，不会保存配置，也不会触发监控或任务执行。',
+                confirmText: '确认发送',
+                cancelText: '取消'
+            });
+        } finally {
+            state.testNotify.confirming = false;
+            state.testNotify.channel = null;
+            state.testNotify.taskId = null;
+            updateTestNotifyUI();
+        }
+        if (!confirmed || state.selectedId !== taskId) return;
+        var form = byId('taskForm');
+        if (!form) return;
+        var data;
+        try {
+            data = F.read(form, state.baseConfig, { ignoreName: true });
+        } catch (error) {
+            U.toast(error && error.message ? error.message : '读取当前表单失败', { type: 'error' });
+            return;
+        }
+        state.testNotify.busy = true;
+        state.testNotify.channel = channel;
+        state.testNotify.taskId = taskId;
+        updateTestNotifyUI();
+        setTestNotifyStatus('正在发送测试消息到「' + label + '」…', 'pending', taskId);
+        try {
+            var response = await api(
+                '/api/tasks/' + encodeURIComponent(taskId) + '/test-notification/' + encodeURIComponent(channel),
+                { method: 'POST', body: { config: data.config } }
+            );
+            var success = !!(response && response.status === 'success');
+            var message = response && typeof response.message === 'string' && response.message
+                ? response.message
+                : (success ? '测试推送已发送' : '测试推送失败');
+            U.toast(message, { type: success ? 'success' : 'error' });
+            setTestNotifyStatus(message, success ? 'success' : 'error', taskId);
+        } catch (error) {
+            var errorMessage = error && error.message ? error.message : '测试推送失败';
+            U.toast(errorMessage, { type: 'error' });
+            setTestNotifyStatus(errorMessage, 'error', taskId);
+        } finally {
+            state.testNotify.busy = false;
+            state.testNotify.channel = null;
+            state.testNotify.taskId = null;
+            updateTestNotifyUI();
+        }
     }
 
     async function loadHistory(taskId, options) {
@@ -2670,9 +2771,11 @@
     }
 
     function handleDocumentClick(event) {
-        var target = event.target && event.target.closest ? event.target.closest('[data-action]') : null;
+        var target = event.target && event.target.closest
+            ? event.target.closest('[data-action], [data-toggle-card]')
+            : null;
         if (!target) return;
-        var action = target.dataset.action;
+        var action = target.dataset.action || (target.dataset.toggleCard ? 'toggle-card' : '');
         var form = byId('taskForm');
         if (form && form.contains(target)) {
             var result = F.handleClick(event, form);
@@ -2746,6 +2849,9 @@
         } else if (action === 'preview-toggle-raw') {
             event.preventDefault();
             togglePreviewRaw();
+        } else if (action === 'test-notification') {
+            event.preventDefault();
+            testNotification(target.dataset.channel);
         } else if (action === 'refresh-history' || action === 'retry-history') {
             event.preventDefault();
             if (state.selectedId) loadHistory(state.selectedId);
@@ -2950,6 +3056,7 @@
     global.TaskNyaTasks = {
         state: state,
         refresh: function () { return loadTasks({ force: true, silent: false }); },
-        select: selectTask
+        select: selectTask,
+        testNotification: testNotification
     };
 })(window);

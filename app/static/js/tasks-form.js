@@ -88,6 +88,13 @@
         { key: 'gpu_info', label: 'GPU 信息' }
     ];
 
+    var TEST_NOTIFICATION_CHANNELS = [
+        { section: 'generic_webhook', label: '通用 Webhook' },
+        { section: 'webhook', label: '飞书机器人' },
+        { section: 'wecom', label: '企业微信' },
+        { section: 'email', label: '邮件通知' }
+    ];
+
     var REPORT_FIELDS = [
         { key: 'summary', label: '报告摘要统计', help: '例如新增、删除、修改数量' },
         { key: 'details', label: '详细文件列表', help: '新增、删除、修改的文件明细' },
@@ -874,7 +881,8 @@
 
     function renderSegmentedRadio(options) {
         return (
-            '<div class="segmented" role="radiogroup" aria-label="' + escapeAttr(options.label || '') + '">' +
+            '<div class="segmented' + (options.className ? ' ' + escapeAttr(options.className) : '') +
+            '" role="radiogroup" aria-label="' + escapeAttr(options.label || '') + '">' +
             options.options.map(function (option) {
                 return (
                     '<label class="seg-option">' +
@@ -882,7 +890,9 @@
                     '" data-config="' + escapeAttr(options.path) + '"' +
                     (options.extraAttr || '') +
                     (String(options.value) === String(option.value) ? ' checked' : '') + '>' +
-                    '<span>' + escapeHtml(option.label) + '</span>' +
+                    '<span>' + escapeHtml(option.label) +
+                    (option.hint ? '<small>' + escapeHtml(option.hint) + '</small>' : '') +
+                    '</span>' +
                     '</label>'
                 );
             }).join('') +
@@ -892,7 +902,8 @@
 
     function renderConfig(container, config, options) {
         var settings = options || {};
-        var openCards = settings.openCards || {};
+        var openCards = settings.openCards || moduleState.openCards || {};
+        moduleState.openCards = openCards;
         var monitor = config.monitor;
         var taskName = settings.taskName || monitor.project_name || '';
         var conditionRadios = renderSegmentedRadio({
@@ -986,7 +997,8 @@
         var monitor = config.monitor;
         var enabled = bool(monitor[def.configKey]);
         var bodyId = 'monitor-body-' + def.key;
-        var open = enabled || !!openCards[bodyId];
+        var hasStoredOpen = Object.prototype.hasOwnProperty.call(openCards, bodyId);
+        var open = hasStoredOpen ? !!openCards[bodyId] : enabled;
         return (
             '<section class="card config-card monitor-card' + (enabled ? ' is-enabled' : '') +
             (open ? '' : ' collapsed') + '" data-monitor-card="' + escapeAttr(def.key) + '">' +
@@ -1001,12 +1013,12 @@
             escapeAttr(def.key) + '"' + (enabled ? ' checked' : '') + ' aria-label="启用' + escapeAttr(def.label) + '">' +
             '<span class="switch-track"></span>' +
             '</label>' +
-            '<button type="button" class="icon-btn icon-btn-sm card-toggle" data-toggle-card="' + escapeAttr(bodyId) +
+            '<button type="button" class="icon-btn icon-btn-sm card-toggle" data-action="toggle-card" data-toggle-card="' + escapeAttr(bodyId) +
             '" aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="' + escapeAttr(bodyId) +
             '" aria-label="展开或收起' + escapeAttr(def.label) + '">' + icon('chevronDown', 16) + '</button>' +
             '</div>' +
             '</div>' +
-            '<div class="config-card-body" id="' + escapeAttr(bodyId) + '">' +
+            '<div class="config-card-body" id="' + escapeAttr(bodyId) + '"' + (open ? '' : ' hidden') + '>' +
             renderMonitorBody(def, monitor) +
             '</div>' +
             '</section>'
@@ -1434,7 +1446,9 @@
         var channel = options.channel;
         var enabled = bool(channel.enabled);
         var bodyId = 'channel-body-' + section;
-        var open = enabled || options.forceOpen || !!options.openCards[bodyId];
+        var openCards = options.openCards || {};
+        var hasStoredOpen = Object.prototype.hasOwnProperty.call(openCards, bodyId);
+        var open = hasStoredOpen ? !!openCards[bodyId] : (enabled || options.forceOpen);
         return (
             '<section class="card config-card channel-card' + (enabled ? ' is-enabled' : '') +
             (open ? '' : ' collapsed') + '" data-channel-card="' + escapeAttr(section) + '">' +
@@ -1449,12 +1463,13 @@
             escapeAttr(section) + '"' + (enabled ? ' checked' : '') + ' aria-label="启用' + escapeAttr(options.title) + '">' +
             '<span class="switch-track"></span>' +
             '</label>' +
-            '<button type="button" class="icon-btn icon-btn-sm card-toggle" data-toggle-card="' + escapeAttr(bodyId) +
+            '<button type="button" class="icon-btn icon-btn-sm card-toggle" data-action="toggle-card" data-toggle-card="' + escapeAttr(bodyId) +
             '" aria-expanded="' + (open ? 'true' : 'false') + '" aria-controls="' + escapeAttr(bodyId) +
             '" aria-label="展开或收起' + escapeAttr(options.title) + '">' + icon('chevronDown', 16) + '</button>' +
             '</div>' +
             '</div>' +
-            '<div class="config-card-body" id="' + escapeAttr(bodyId) + '">' + options.bodyHtml + '</div>' +
+            '<div class="config-card-body" id="' + escapeAttr(bodyId) + '"' + (open ? '' : ' hidden') + '>' +
+            options.bodyHtml + '</div>' +
             '</section>'
         );
     }
@@ -1507,7 +1522,7 @@
             '<div data-style-panel="text"' + (style === 'text' ? '' : ' hidden') + '>' +
             '<div class="callout info">' +
             '<span class="callout-icon">' + icon('chat', 17) + '</span>' +
-            '<div><strong>简洁文本模式</strong>：TaskNya 自动生成适合 QQ 的纯文本摘要，仅替换请求 Body 中的 ' +
+            '<div><strong>普通用户 · 简洁文本模式</strong>：TaskNya 自动生成适合 QQ 的纯文本摘要，仅替换请求 Body 中的 ' +
             '<code>content</code> 字段，其余 JSON 字段（如 <code>umo</code>、<code>message_type</code>）保持不变。' +
             '原 content 中的静态 http(s) 链接（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、名言之前。' +
             '摘要条目数量受上方“智能摘要上限”控制；开启“显示名言”时在末尾追加一句。</div>' +
@@ -1520,7 +1535,7 @@
             '<div data-style-panel="markdown"' + (style === 'markdown' ? '' : ' hidden') + '>' +
             '<div class="callout info">' +
             '<span class="callout-icon">' + icon('sparkles', 17) + '</span>' +
-            '<div><strong>Markdown 模式</strong>：TaskNya 自动生成结构化 Markdown 摘要，仅替换请求 Body 中的 ' +
+            '<div><strong>官方 Bot · Markdown 模式</strong>：TaskNya 自动生成结构化 Markdown 摘要，仅替换请求 Body 中的 ' +
             '<code>content</code> 字段，自定义 JSON 的其余字段保持不变；原 content 中的静态 http(s) 链接' +
             '（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、引用语录之前；开启“显示名言”时在末尾追加 <code>&gt; 语录</code>。</div>' +
             '</div>' +
@@ -1579,13 +1594,16 @@
                 path: 'generic_webhook.style',
                 value: style,
                 label: 'Webhook 消息样式',
+                className: 'style-choice-group',
                 options: [
-                    { value: 'custom', label: '自定义 JSON' },
-                    { value: 'text', label: '简洁文本' },
-                    { value: 'markdown', label: 'Markdown' }
+                    { value: 'text', label: '普通用户 · 简洁文本', hint: '纯文本排版，普通账号可直接阅读' },
+                    { value: 'markdown', label: '官方 Bot · Markdown', hint: '结构化 Markdown 排版，适合官方 Bot' },
+                    { value: 'custom', label: '自定义 JSON', hint: '自行编写完整请求 Body' }
                 ],
                 extraAttr: ' data-style-radio'
             }) +
+            '<p class="style-choice-help">样式只改变排版，发送账号由接收端决定。</p>' +
+            renderPreviewPanel(style) +
             '<div class="form-grid cols-2 style-options">' +
             renderNumberField({
                 path: 'generic_webhook.max_items',
@@ -1633,6 +1651,49 @@
             '已保存的 URL 或鉴权信息可能以 *** 显示，留空提交即保持不变。</div>' +
             '</div>' +
             '</div>'
+        );
+    }
+
+    function renderPreviewPanel(style) {
+        var currentStyle = ['custom', 'text', 'markdown'].indexOf(style) === -1 ? 'custom' : style;
+        var testButtons = TEST_NOTIFICATION_CHANNELS.map(function (item) {
+            return (
+                '<div class="preview-test-item">' +
+                '<span class="preview-test-channel">' + escapeHtml(item.label) + '</span>' +
+                '<button type="button" class="btn btn-secondary btn-sm test-push-btn" data-action="test-notification"' +
+                ' data-channel="' + escapeAttr(item.section) + '" data-channel-label="' + escapeAttr(item.label) +
+                '" title="测试推送到' + escapeAttr(item.label) + '">' +
+                icon('send', 13) + ' 测试推送</button>' +
+                '</div>'
+            );
+        }).join('');
+        return (
+            '<section class="card preview-panel" id="previewPanel">' +
+            '<div class="preview-head">' +
+            '<div class="preview-head-title">' +
+            '<span class="icon-tile tone-blue">' + icon('eye', 19) + '</span>' +
+            '<div><h3>通知内容预览</h3><p>随样式选择自动更新，仅本地生成预览</p></div>' +
+            '</div>' +
+            '<div class="preview-actions">' +
+            '<span class="preview-style-badge" id="previewStyleBadge">' + escapeHtml(getStyleLabel(currentStyle)) + '</span>' +
+            '<button type="button" class="btn btn-ghost btn-sm" data-action="preview-toggle-raw" id="previewRawBtn"' +
+            (currentStyle === 'markdown' ? '' : ' hidden') + '>查看原文</button>' +
+            '<button type="button" class="btn btn-secondary btn-sm" data-action="preview-copy" id="previewCopyBtn">' +
+            icon('copy', 14) + ' 复制</button>' +
+            '<button type="button" class="btn btn-primary btn-sm" data-action="preview-generate" id="previewGenerateBtn">' +
+            icon('refresh', 14) + ' 生成预览</button>' +
+            '</div>' +
+            '</div>' +
+            '<div class="preview-test-bar">' +
+            '<span class="preview-test-label">测试推送会真实发送当前表单，不保存配置，不触发监控</span>' +
+            '<div class="preview-test-actions" aria-label="测试推送渠道">' + testButtons + '</div>' +
+            '</div>' +
+            '<div class="preview-body" id="previewBody">' +
+            '<div class="preview-placeholder">' + icon('eye', 22) +
+            '<p>选择样式或编辑配置后自动生成预览</p></div>' +
+            '</div>' +
+            '<p class="preview-test-status" id="testNotifyStatus" role="status" aria-live="polite" hidden></p>' +
+            '</section>'
         );
     }
 
@@ -1784,7 +1845,8 @@
 
     function renderNotifications(container, config, options) {
         var settings = options || {};
-        var openCards = settings.openCards || {};
+        var openCards = settings.openCards || moduleState.openCards || {};
+        moduleState.openCards = openCards;
         var channels = [config.webhook, config.generic_webhook, config.wecom, config.email];
         var enabledCount = channels.filter(function (channel) {
             return bool(channel && channel.enabled);
@@ -1836,26 +1898,6 @@
                 openCards: openCards,
                 bodyHtml: renderEmailBody(config.email)
             }) +
-
-            '<section class="card preview-panel" id="previewPanel">' +
-            '<div class="preview-head">' +
-            '<div class="preview-head-title">' +
-            '<span class="icon-tile tone-blue">' + icon('eye', 19) + '</span>' +
-            '<div><h3>通知内容预览</h3><p>本地生成预览，不直接连接 QQ 或任何通知服务</p></div>' +
-            '</div>' +
-            '<div class="preview-actions">' +
-            '<span class="preview-style-badge" id="previewStyleBadge">简洁文本</span>' +
-            '<button type="button" class="btn btn-ghost btn-sm" data-action="preview-toggle-raw" id="previewRawBtn" hidden>查看原文</button>' +
-            '<button type="button" class="btn btn-secondary btn-sm" data-action="preview-copy" id="previewCopyBtn">' +
-            icon('copy', 14) + ' 复制</button>' +
-            '<button type="button" class="btn btn-primary btn-sm" data-action="preview-generate" id="previewGenerateBtn">' +
-            icon('refresh', 14) + ' 生成预览</button>' +
-            '</div>' +
-            '</div>' +
-            '<div class="preview-body" id="previewBody">' +
-            '<div class="preview-placeholder">' + icon('eye', 22) + '<p>点击“生成预览”查看当前配置生成的通知内容</p></div>' +
-            '</div>' +
-            '</section>' +
             '</div>';
         container.innerHTML = html;
     }
@@ -2085,22 +2127,12 @@
             var card = root.querySelector('[data-monitor-card="' + key + '"]');
             if (!card) return;
             card.classList.toggle('is-enabled', checkbox.checked);
-            if (checkbox.checked) {
-                card.classList.remove('collapsed');
-                var toggle = card.querySelector('.card-toggle');
-                if (toggle) toggle.setAttribute('aria-expanded', 'true');
-            }
         });
         root.querySelectorAll('input[data-channel]').forEach(function (checkbox) {
             var section = checkbox.dataset.channel;
             var card = root.querySelector('[data-channel-card="' + section + '"]');
             if (!card) return;
             card.classList.toggle('is-enabled', checkbox.checked);
-            if (checkbox.checked) {
-                card.classList.remove('collapsed');
-                var toggle = card.querySelector('.card-toggle');
-                if (toggle) toggle.setAttribute('aria-expanded', 'true');
-            }
         });
         root.querySelectorAll('[data-headers-editor]').forEach(syncHeadersModeUI);
         updateSourceUI(root);
@@ -2448,10 +2480,33 @@
         'condition-node'
     ];
 
+    function rememberCardOpen(bodyId, open) {
+        if (!bodyId) return;
+        if (!moduleState.openCards) moduleState.openCards = {};
+        moduleState.openCards[bodyId] = !!open;
+    }
+
+    function setCardOpen(card, body, toggle, open) {
+        if (card) card.classList.toggle('collapsed', !open);
+        if (body) body.hidden = !open;
+        if (toggle) toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+
+    function openCardFor(control) {
+        var card = control ? control.closest('.config-card') : null;
+        if (!card) return;
+        var body = card.querySelector('.config-card-body');
+        var toggle = card.querySelector('.card-toggle');
+        setCardOpen(card, body, toggle, true);
+        if (body && body.id) rememberCardOpen(body.id, true);
+    }
+
     function handleClick(event, root) {
-        var target = event.target && event.target.closest ? event.target.closest('[data-action]') : null;
+        var target = event.target && event.target.closest
+            ? event.target.closest('[data-action], [data-toggle-card]')
+            : null;
         if (!target || !root.contains(target)) return { handled: false, dirty: false };
-        var action = target.dataset.action;
+        var action = target.dataset.action || (target.dataset.toggleCard ? 'toggle-card' : '');
         if (FORM_ACTIONS.indexOf(action) === -1) return { handled: false, dirty: false };
         event.preventDefault();
 
@@ -2461,15 +2516,8 @@
             var card = target.closest('.config-card');
             if (body && card) {
                 var collapsed = body.hidden || card.classList.contains('collapsed');
-                if (collapsed) {
-                    card.classList.remove('collapsed');
-                    body.hidden = false;
-                    target.setAttribute('aria-expanded', 'true');
-                } else {
-                    card.classList.add('collapsed');
-                    body.hidden = true;
-                    target.setAttribute('aria-expanded', 'false');
-                }
+                setCardOpen(card, body, target, collapsed);
+                rememberCardOpen(bodyId, collapsed);
             }
             return { handled: true, dirty: false };
         }
@@ -2665,6 +2713,7 @@
             var checkbox = root.querySelector('input[data-monitor="' + monitorKey + '"]');
             if (checkbox) {
                 checkbox.checked = !checkbox.checked;
+                if (checkbox.checked) openCardFor(checkbox);
                 syncUI(root);
             }
             return { handled: true, dirty: true };
@@ -2717,28 +2766,16 @@
     function handleChange(event, root) {
         var target = event.target;
         if (!target) return { handled: false, dirty: false };
-        if (target.matches && target.matches('input[data-monitor]')) {
-            var card = target.closest('.config-card');
-            if (card && target.checked) {
-                card.classList.remove('collapsed');
-                var toggle = card.querySelector('.card-toggle');
-                if (toggle) toggle.setAttribute('aria-expanded', 'true');
-            }
-        }
-        if (target.matches && target.matches('input[data-channel]')) {
-            var channelCard = target.closest('.config-card');
-            if (channelCard && target.checked) {
-                channelCard.classList.remove('collapsed');
-                var channelToggle = channelCard.querySelector('.card-toggle');
-                if (channelToggle) channelToggle.setAttribute('aria-expanded', 'true');
-            }
+        if (target.matches && target.matches('input[data-monitor], input[data-channel]') && target.checked) {
+            openCardFor(target);
         }
         syncUI(root);
         return { handled: true, dirty: true };
     }
 
     var moduleState = {
-        lastTaskName: ''
+        lastTaskName: '',
+        openCards: {}
     };
 
     function setLastTaskName(name) {
@@ -2746,8 +2783,8 @@
     }
 
     function getStyleLabel(style) {
-        if (style === 'markdown') return 'Markdown';
-        if (style === 'text') return '简洁文本';
+        if (style === 'markdown') return '官方 Bot · Markdown';
+        if (style === 'text') return '普通用户 · 简洁文本';
         return '自定义 JSON';
     }
 
