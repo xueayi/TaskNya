@@ -636,8 +636,11 @@ def test_apply_config_rolls_back_when_rebuilt_runner_fails_to_start(client, monk
     assert client.post('/api/tasks/{}/stop'.format(task_id)).status_code == 200
 
 
-def test_api_event_as_and_condition_and_legacy_manual_trigger(client, tmp_path, monkeypatch):
+def test_api_event_as_and_condition_waits_for_other_conditions(client, tmp_path, monkeypatch):
+    import core.tasks as tasks_module
+
     file_path = tmp_path / 'and.txt'
+    sent_calls = []
 
     def factory(config):
         def file_check(_monitor):
@@ -647,7 +650,14 @@ def test_api_event_as_and_condition_and_legacy_manual_trigger(client, tmp_path, 
 
         return [FakeMonitor('文件监控', file_check)]
 
-    install_fake(monkeypatch, factory)
+    fake_cls = install_fake(monkeypatch, factory)
+    original_send = tasks_module.send_task_notification
+
+    def counting_send(*args, **kwargs):
+        sent_calls.append((args, kwargs))
+        return original_send(*args, **kwargs)
+
+    monkeypatch.setattr(tasks_module, 'send_task_notification', counting_send)
     config = base_config(
         project_name='API且条件',
         check_interval=0.05,
@@ -669,17 +679,10 @@ def test_api_event_as_and_condition_and_legacy_manual_trigger(client, tmp_path, 
         message='首次检查未完成',
     )
 
-    # 仅文件事件不能满足 AND，API 条件真实生效
-    file_path.write_text('done', encoding='utf-8')
-    wait_until(
-        lambda: 'file' in service._runners[task_id].engine.events,
-        message='文件事件未记录',
-    )
-    time.sleep(0.25)
-    assert client.get('/api/tasks/{}/history'.format(task_id)).get_json()['history'] == []
-
-    # 旧手动触发仍然直接发送、写入手动触发历史，并做认证校验
+    # 旧手动触发认证校验保留
     assert client.post('/api/tasks/{}/trigger'.format(task_id), json={}).status_code == 401
+
+    # API 先到只记录条件事件，不写历史也不发送通知
     response = client.post(
         '/api/tasks/{}/trigger'.format(task_id),
         json={'message': '外部消息'},
@@ -687,7 +690,18 @@ def test_api_event_as_and_condition_and_legacy_manual_trigger(client, tmp_path, 
     )
     assert response.status_code == 200
     assert response.get_json()['status'] == 'success'
+    assert response.get_json()['history_id'] is None
+    wait_until(
+        lambda: 'api' in service._runners[task_id].engine.external_events,
+        message='API 事件未记录',
+    )
+    time.sleep(0.25)
+    assert client.get('/api/tasks/{}/history'.format(task_id)).get_json()['history'] == []
+    assert sent_calls == []
+    assert fake_cls.sent == []
 
+    # 其余条件满足后 AND 才成立，且仅触发一次
+    file_path.write_text('done', encoding='utf-8')
     history = wait_until(
         lambda: (
             lambda items: items if any(
@@ -699,13 +713,74 @@ def test_api_event_as_and_condition_and_legacy_manual_trigger(client, tmp_path, 
         timeout=2.0,
         message='API 与文件 AND 条件未触发',
     )
-    assert any(item.get('method') == '手动触发' for item in history)
+    wait_until(lambda: len(sent_calls) == 1, message='通知未发送')
+    time.sleep(0.25)
+    history = client.get('/api/tasks/{}/history'.format(task_id)).get_json()['history']
+    assert len(history) == 1
+    assert not any(item.get('method') == '手动触发' for item in history)
     combined = [item for item in history if 'API' in (item.get('method') or '')]
     assert len(combined) == 1
     assert '目标文件检测' in combined[0]['method']
     assert '外部消息' in (combined[0].get('detail') or '')
+    assert len(sent_calls) == 1
+    assert len(fake_cls.sent) == 1
     assert service._runners[task_id].is_alive()
     assert client.post('/api/tasks/{}/stop'.format(task_id)).status_code == 200
+
+
+def test_manual_trigger_still_sends_for_non_combined_task(client, monkeypatch):
+    fake_cls = install_fake(
+        monkeypatch,
+        lambda config: (
+            [FakeMonitor('文件监控', lambda _m: (False, '未完成', None))]
+            if config.get('monitor', {}).get('check_file_enabled')
+            else []
+        ),
+    )
+    scenarios = [
+        ('or', True),
+        ('and', False),
+    ]
+    service = get_service()
+    for index, (mode, file_enabled) in enumerate(scenarios):
+        name = '普通手动触发{}'.format(index)
+        config = base_config(
+            project_name=name,
+            check_interval=0.05,
+            condition_mode=mode,
+            continuous_mode=False,
+            check_file_enabled=file_enabled,
+            check_file_path='/tmp/tasknya_manual_nonexistent',
+            check_api_enabled=True,
+        )
+        task_id = client.post(
+            '/api/tasks', json={'name': name, 'config': config}
+        ).get_json()['id']
+        assert client.post('/api/tasks/{}/start'.format(task_id)).status_code == 200
+        wait_until(
+            lambda: (
+                service._runners.get(task_id) is not None
+                and service._runners[task_id].is_alive()
+                and find_task(client, task_id)['status'] in ('running', 'rechecking')
+                and (not file_enabled or find_task(client, task_id)['scanned_count'] >= 1)
+            ),
+            message='首次检查未完成',
+        )
+
+        response = client.post(
+            '/api/tasks/{}/trigger'.format(task_id),
+            json={'message': '手动消息'},
+        )
+        assert response.status_code == 200
+        assert response.get_json()['status'] == 'success'
+        history = client.get('/api/tasks/{}/history'.format(task_id)).get_json()['history']
+        assert len(history) == 1
+        assert history[0]['method'] == '手动触发'
+        assert history[0]['detail'] == '手动消息'
+        assert len(fake_cls.sent) == 1
+        assert 'api' not in service._runners[task_id].engine.external_events
+        assert service._runners[task_id].is_alive()
+        assert client.post('/api/tasks/{}/stop'.format(task_id)).status_code == 200
 
 
 def test_task_error_is_visible_when_start_fails(client, monkeypatch):

@@ -555,6 +555,11 @@ class TaskService:
                      payload: Any = None,
                      headers: Any = None) -> Dict[str, Any]:
         body = payload if isinstance(payload, dict) else {}
+        condition_method = str(body.get('method') or 'API触发')
+        condition_detail = str(
+            body.get('message') or body.get('detail') or 'API触发'
+        )
+        runner = None
         with self._lock:
             record = self._get_record_locked(task_id)
             monitor_cfg = record.config.get('monitor', {})
@@ -573,22 +578,33 @@ class TaskService:
             detail = body.get('message') or body.get('detail') or '手动触发通知'
             detail = str(detail)
             project_name = body.get('project_name') or monitor_cfg.get('project_name') or task_name
+            runner = self._runners.get(task_id)
+
+        api_event_recorded = False
+        if runner is not None and runner.is_alive():
+            try:
+                api_event_recorded = runner.note_api_event(
+                    condition_method, condition_detail
+                )
+            except Exception as exc:
+                logger.debug('注入 API 条件事件失败: %s', exc)
+
+        if api_event_recorded:
+            return {
+                'status': 'success',
+                'message': 'API 条件事件已记录',
+                'results': {},
+                'delivery': {},
+                'history_id': None,
+            }
+
+        with self._lock:
+            record = self._get_record_locked(task_id)
             history_id = self.store.add_history(
                 task_id, timestamp, method, detail, None, {}
             )
             record.last_success = timestamp
             self.store.update_task(record)
-            runner = self._runners.get(task_id)
-            condition_method = str(body.get('method') or 'API触发')
-            condition_detail = str(
-                body.get('message') or body.get('detail') or 'API触发'
-            )
-
-        if runner is not None and runner.is_alive():
-            try:
-                runner.note_api_event(condition_method, condition_detail)
-            except Exception as exc:
-                logger.debug('注入 API 条件事件失败: %s', exc)
 
         future = self._submit_notification(
             task_id=task_id,

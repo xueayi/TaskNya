@@ -753,7 +753,7 @@ class TestRunningTasks:
             check_interval=0.1,
             check_file_enabled=True,
             check_file_path=str(file_path),
-            condition_mode='and',
+            condition_mode='or',
             continuous_mode=True,
             check_api_enabled=True,
             check_api_auth_token='secret-token',
