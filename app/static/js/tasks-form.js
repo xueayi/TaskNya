@@ -220,6 +220,7 @@
                 retry_count: 2,
                 timeout: 10,
                 style: 'text',
+                include_anime_quote: true,
                 max_items: 10,
                 report_url: '',
                 include_project_name: true,
@@ -386,6 +387,18 @@
         return defaultGenericBody();
     }
 
+    function bodyHasAnimeQuote(body) {
+        if (typeof body === 'string') return body.indexOf('${anime_quote}') !== -1;
+        if (body && typeof body === 'object') {
+            try {
+                return JSON.stringify(body).indexOf('${anime_quote}') !== -1;
+            } catch (error) {
+                return false;
+            }
+        }
+        return false;
+    }
+
     function normalizeConfig(config, name) {
         var defaults = createDefaultConfig(name);
         if (!U.isPlainObject(config)) return defaults;
@@ -395,12 +408,25 @@
         if (!U.isPlainObject(merged.generic_webhook)) merged.generic_webhook = defaults.generic_webhook;
 
         if (config.generic_webhook && U.isPlainObject(config.generic_webhook)) {
+            var rawGeneric = config.generic_webhook;
             if (!config.generic_webhook.style) merged.generic_webhook.style = 'custom';
             if (U.isPlainObject(config.generic_webhook.headers)) {
                 merged.generic_webhook.headers = U.deepClone(config.generic_webhook.headers);
             }
             if (config.generic_webhook.body !== undefined) {
                 merged.generic_webhook.body = normalizeBody(config.generic_webhook.body);
+            }
+            var hasExplicitQuote = Object.prototype.hasOwnProperty.call(rawGeneric, 'include_anime_quote') &&
+                rawGeneric.include_anime_quote !== undefined &&
+                rawGeneric.include_anime_quote !== null &&
+                rawGeneric.include_anime_quote !== '';
+            if (hasExplicitQuote) {
+                merged.generic_webhook.include_anime_quote = bool(rawGeneric.include_anime_quote);
+            } else {
+                var quoteSourceBody = rawGeneric.body !== undefined && rawGeneric.body !== null
+                    ? rawGeneric.body
+                    : merged.generic_webhook.body;
+                merged.generic_webhook.include_anime_quote = bodyHasAnimeQuote(quoteSourceBody);
             }
         }
         if (['custom', 'text', 'markdown'].indexOf(merged.generic_webhook.style) === -1) {
@@ -1456,7 +1482,9 @@
                 placeholder: '{"content": "[${project_name}] ${method}: ${detail}"}',
                 actions: '<button type="button" class="btn btn-ghost btn-xs" data-action="format-json" data-target="' +
                     escapeAttr(bodyId) + '">' + icon('braces', 13) + ' 格式化</button>',
-                help: '支持 ${...} 变量；切换到简洁文本或 Markdown 时，此 JSON 原样保留，仅替换 content 字段。',
+                help: '支持 ${...} 变量；切换到简洁文本或 Markdown 时，此 JSON 原样保留，仅替换 content 字段。' +
+                    '原 content 中的静态 http(s) 链接会去除 emoji 后按原顺序保留在末尾、名言之前。' +
+                    '${anime_quote} 在原位置替换；无占位符且含 content 时，开启“显示名言”会追加在末尾。',
                 vars: renderVarChips(bodyId),
                 span: 2
             }) +
@@ -1481,7 +1509,8 @@
             '<span class="callout-icon">' + icon('chat', 17) + '</span>' +
             '<div><strong>简洁文本模式</strong>：TaskNya 自动生成适合 QQ 的纯文本摘要，仅替换请求 Body 中的 ' +
             '<code>content</code> 字段，其余 JSON 字段（如 <code>umo</code>、<code>message_type</code>）保持不变。' +
-            '摘要条目数量受上方“智能摘要上限”控制。</div>' +
+            '原 content 中的静态 http(s) 链接（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、名言之前。' +
+            '摘要条目数量受上方“智能摘要上限”控制；开启“显示名言”时在末尾追加一句。</div>' +
             '</div>' +
             retainedHtml +
             '</div>'
@@ -1492,7 +1521,8 @@
             '<div class="callout info">' +
             '<span class="callout-icon">' + icon('sparkles', 17) + '</span>' +
             '<div><strong>Markdown 模式</strong>：TaskNya 自动生成结构化 Markdown 摘要，仅替换请求 Body 中的 ' +
-            '<code>content</code> 字段，自定义 JSON 的其余字段保持不变；可在下方预览渲染效果。</div>' +
+            '<code>content</code> 字段，自定义 JSON 的其余字段保持不变；原 content 中的静态 http(s) 链接' +
+            '（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、引用语录之前；开启“显示名言”时在末尾追加 <code>&gt; 语录</code>。</div>' +
             '</div>' +
             retainedHtml +
             '</div>'
@@ -1574,6 +1604,15 @@
                 value: g.report_url,
                 placeholder: 'https://reports.example.com/task',
                 help: '在通知中附带可访问的报告地址。'
+            }) +
+            '</div>' +
+            '<div class="form-grid cols-2 style-options" style="margin-top:12px">' +
+            renderSwitchField({
+                path: 'generic_webhook.include_anime_quote',
+                label: '显示名言',
+                checked: g.include_anime_quote !== false,
+                help: '关闭时不请求也不展示语录；旧配置未指定时沿用原 Body 是否包含 ${anime_quote}。',
+                span: 2
             }) +
             '</div>' +
             stylePanelCustom +

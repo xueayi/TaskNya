@@ -10,7 +10,7 @@ TaskNya 在**通用 Webhook** 的 Body（JSON）以及部分渠道的**自定义
 
 - **写法**：一律使用 `${变量名}`，例如 `${project_name}`、`${duration}`。
 - **大小写**：变量名区分大小写，须与下表完全一致。
-- **`${anime_quote}`**：仅当模板字符串中**包含**该占位符时，程序才会请求 [Hitokoto（一言）](https://developer.hitokoto.cn/) API 获取语录；未使用时不会发起网络请求。
+- **`${anime_quote}`**：通用 Webhook 的 **显示名言** 开关（`generic_webhook.include_anime_quote`）控制是否获取和展示语录；关闭时不会请求 [Hitokoto（一言）](https://developer.hitokoto.cn/) API，也不会展示语录。旧配置未显式指定该开关时，按原 `body` 是否包含 `${anime_quote}` 推断；包含占位符时切换消息样式仍保持开启。
 - **目录监控 / 无报告数据时**：与报告相关的变量会退化为空字符串或 `无`（与实现一致），不会在 JSON 中留下未替换的 `${...}`。
 
 ---
@@ -27,7 +27,7 @@ TaskNya 在**通用 Webhook** 的 Body（JSON）以及部分渠道的**自定义
 | `${hostname}` | 主机名（Linux 为 `uname` 节点名，Windows 为环境变量 `COMPUTERNAME`） |
 | `${gpu_info}` | GPU 信息（若本次上下文未采集则可能为空） |
 | `${detail}` | 触发详情；CLI `--message` 的文本会填入此变量；**目录变化检测**且存在报告时，会与报告摘要语义对齐（多文件感知场景下常作为简短摘要） |
-| `${anime_quote}` | 二次元语录；见上文「仅当模板包含时才请求 API」 |
+| `${anime_quote}` | 二次元语录；由 `generic_webhook.include_anime_quote` 控制是否获取和展示 |
 | `${report_summary}` | 目录报告统计摘要（如「新增 x 项, 删除 y 项」） |
 | `${report_total}` | 变化总数（数值的字符串形式） |
 | `${report_scan_path}` | 扫描路径 |
@@ -72,7 +72,7 @@ TaskNya 在**通用 Webhook** 的 Body（JSON）以及部分渠道的**自定义
 }
 ```
 
-发送前会被替换为真实字符串；若包含 `${anime_quote}`，则 `footer` 会填入一言返回的语录。
+发送前会被替换为真实字符串；若 `include_anime_quote` 开启（或旧配置的 `body` 含占位符），则 `footer` 会在原位置填入一言返回的语录；关闭时占位符替换为空字符串且不发起语录请求。自定义 `body` 没有占位符但包含 `content` 且显式开启该开关时，会在 `content` 末尾追加一句语录。内置 `text` 样式在末尾追加一句，`markdown` 样式在末尾追加 `> ` 引用；若原 Body 的 `content` 模板含有静态 `http(s)` 链接，则会忽略含 `${...}` 的行、去除 emoji 并按链接去重，保留标签与提取码后按原顺序放在摘要末尾、语录之前。预览使用本地示例语录，不发起网络请求。
 
 ### 2. 目录监控：附带报告摘要与变更列表
 

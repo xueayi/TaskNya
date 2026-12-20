@@ -14,6 +14,7 @@ from typing import Dict, Any
 from copy import deepcopy
 
 from core.config.defaults import DEFAULT_CONFIG
+from core.utils.anime_quote import body_contains_anime_quote
 from core.utils.time_parser import parse_time_to_seconds
 
 logger = logging.getLogger(__name__)
@@ -473,6 +474,26 @@ class ConfigManager:
                 elif "check_directory_continuous_mode" not in monitor and "continuous_mode" in monitor:
                     monitor["check_directory_continuous_mode"] = monitor["continuous_mode"]
 
+        generic = result.get("generic_webhook")
+        if isinstance(generic, dict):
+            user_generic = (
+                user_config.get("generic_webhook")
+                if isinstance(user_config.get("generic_webhook"), dict)
+                else {}
+            )
+            explicit_include = user_generic.get("include_anime_quote")
+            has_explicit = (
+                "include_anime_quote" in user_generic
+                and explicit_include is not None
+                and explicit_include != ""
+            )
+            if not has_explicit:
+                if "body" in user_generic and user_generic.get("body") is not None:
+                    source_body = user_generic.get("body")
+                    generic["include_anime_quote"] = body_contains_anime_quote(source_body)
+                elif generic.get("include_anime_quote") is None or generic.get("include_anime_quote") == "":
+                    generic["include_anime_quote"] = body_contains_anime_quote(generic.get("body"))
+
         return result
 
     @staticmethod
@@ -626,6 +647,14 @@ class ConfigManager:
                     if style not in ("custom", "text", "markdown"):
                         raise ValueError(f"无效的通用 Webhook 样式: {generic['style']!r}")
                     generic["style"] = style
+                if "include_anime_quote" in generic:
+                    raw_include = generic["include_anime_quote"]
+                    if raw_include is None or (isinstance(raw_include, str) and raw_include.strip() == ""):
+                        generic["include_anime_quote"] = body_contains_anime_quote(generic.get("body"))
+                    else:
+                        generic["include_anime_quote"] = _to_bool(raw_include)
+                elif generic:
+                    generic["include_anime_quote"] = body_contains_anime_quote(generic.get("body"))
                 if "max_items" in generic:
                     generic["max_items"] = _to_int(generic["max_items"], minimum=1)
                 if "retry_count" in generic:

@@ -131,6 +131,7 @@ def _resolve_channel_config(config: Dict[str, Any], channel: str) -> Dict[str, A
         generic_keys = {
             "style",
             "body",
+            "include_anime_quote",
             "max_items",
             "report_url",
             "include_project_name",

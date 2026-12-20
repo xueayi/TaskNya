@@ -9,6 +9,7 @@ from typing import Any, Dict, Iterable, Optional
 
 from core.config import ConfigManager, DEFAULT_CONFIG
 from core.task_models import TaskValidationError
+from core.utils.anime_quote import body_contains_anime_quote
 
 try:
     from core.config import (
@@ -252,6 +253,29 @@ def normalize_config(raw_config: Any,
     base = copy.deepcopy(base_config) if isinstance(base_config, dict) else copy.deepcopy(DEFAULT_CONFIG)
     raw_monitor = raw_config.get('monitor') if isinstance(raw_config.get('monitor'), dict) else {}
     base_monitor = base.get('monitor') if isinstance(base.get('monitor'), dict) else {}
+    raw_generic = raw_config.get('generic_webhook') if isinstance(raw_config.get('generic_webhook'), dict) else {}
+    base_generic = base.get('generic_webhook') if isinstance(base.get('generic_webhook'), dict) else {}
+
+    raw_has_include = (
+        'include_anime_quote' in raw_generic
+        and raw_generic.get('include_anime_quote') is not None
+        and raw_generic.get('include_anime_quote') != ''
+    )
+    base_has_include = (
+        not is_new_task
+        and 'include_anime_quote' in base_generic
+        and base_generic.get('include_anime_quote') is not None
+        and base_generic.get('include_anime_quote') != ''
+    )
+    inferred_include = None
+    if not raw_has_include and not base_has_include:
+        if 'body' in raw_generic and raw_generic.get('body') is not None:
+            include_source_body = raw_generic.get('body')
+        elif 'body' in base_generic and base_generic.get('body') is not None:
+            include_source_body = base_generic.get('body')
+        else:
+            include_source_body = DEFAULT_CONFIG.get('generic_webhook', {}).get('body')
+        inferred_include = body_contains_anime_quote(include_source_body)
 
     raw_interval = raw_monitor.get('check_interval', base_monitor.get('check_interval'))
     raw_timeout = raw_monitor.get('timeout', base_monitor.get('timeout'))
@@ -272,6 +296,8 @@ def normalize_config(raw_config: Any,
 
     monitor = merged['monitor']
     generic = merged['generic_webhook']
+    if inferred_include is not None:
+        generic['include_anime_quote'] = inferred_include
 
     # 新任务未显式配置文件/目录稳定期时均默认 60 秒，显式 0 保留
     for delay_key in ('check_file_recheck_delay', 'check_directory_recheck_delay'):
@@ -435,6 +461,8 @@ def ensure_legacy_defaults(config: Dict[str, Any]) -> Dict[str, Any]:
         monitor.setdefault(key, '')
     generic = result.setdefault('generic_webhook', {})
     generic.setdefault('style', 'custom')
+    if generic.get('include_anime_quote') is None or generic.get('include_anime_quote') == '':
+        generic['include_anime_quote'] = body_contains_anime_quote(generic.get('body'))
     generic.setdefault('max_items', 10)
     generic.setdefault('report_url', '')
     return result

@@ -95,6 +95,8 @@ TaskNya 通过 **SMTP** 发信。大部分邮箱需使用 **授权码 / 应用�
 1. 在 TaskNya 中启用 **通用 Webhook**，填写目标 **URL**、**HTTP 方法**（如 `POST`）、**Headers**（常见为 `Content-Type: application/json`）。
 2. **Body** 使用 JSON 字符串；所有字符串值内均可使用 `${变量名}`，见 [内联变量参考](inline_variables.md)。
 3. 按需设置超时与重试次数，避免对端短暂不可用导致漏报。
+4. **显示名言** 开关对应 `generic_webhook.include_anime_quote`，适用于 `custom`、`text`、`markdown` 三种样式；关闭后不会请求或展示语录。旧配置未指定该字段时按原 `body` 是否包含 `${anime_quote}` 推断。
+5. `text` / `markdown` 样式只替换请求 Body 的 `content`，原 JSON 及其中的链接会保留。渲染与预览时，原 `content` 中的静态 `http(s)` 链接行（中文标签、地址及附带提取码）会去 emoji 后按原顺序追加到摘要末尾、名言之前；含 `${...}` 变量的链接不会提取，重复链接只展示一次。`custom` 样式不参与提取，仍按原模板替换变量。
 
 ---
 

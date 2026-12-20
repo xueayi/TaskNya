@@ -21,10 +21,20 @@ from core.notifier.message_builder import (
     format_file_list,
     parse_max_items,
     render_task_content,
+    strip_emoji,
 )
-from core.utils.anime_quote import get_anime_quote
+from core.utils.anime_quote import (
+    SAMPLE_ANIME_QUOTE,
+    body_contains_anime_quote,
+    get_anime_quote,
+)
 
 logger = logging.getLogger(__name__)
+
+_URL_PATTERN = re.compile(r"https?://[^\s<>\"'`，。；、）】》]+", re.IGNORECASE)
+_SEPARATOR_LINE_RE = re.compile(r"^[\s\-=_*~—–·.]+$")
+_SECTION_HEADER_RE = re.compile(r"^[\[【][^\]】]*[\]】]$")
+_EXTRACTION_CODE_MARKERS = ("提取码", "提取碼")
 
 
 def _parse_retry_count(value: Any, default: int = 0) -> int:
@@ -33,6 +43,22 @@ def _parse_retry_count(value: Any, default: int = 0) -> int:
     except (TypeError, ValueError):
         return default
     return min(max(count, 0), 5)
+
+
+def _parse_bool_flag(value: Any, default: bool = False) -> bool:
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "y", "on"):
+            return True
+        if lowered in ("false", "0", "no", "n", "off"):
+            return False
+    return bool(value)
 
 
 class GenericWebhookNotifier(BaseNotifier):
@@ -44,6 +70,7 @@ class GenericWebhookNotifier(BaseNotifier):
 
     配置项:
         - style: custom（默认，兼容旧 body 模板）/ text / markdown
+        - include_anime_quote: 是否显示语录；缺省时按原 body 是否含 ${anime_quote} 推断
         - max_items: 明细条数上限，默认 10
         - report_url: 报告链接，可写入正文与 ${report_url} 变量
         - body: 自定义 Body（字符串或字典）；text/markdown 风格下保留原 JSON 结构，仅替换 content
@@ -74,6 +101,11 @@ class GenericWebhookNotifier(BaseNotifier):
         if self.style not in self.ALLOWED_STYLES:
             logger.warning(f"不支持的通用 Webhook 风格 '{self.style}'，已回退到 custom")
             self.style = "custom"
+        raw_include_quote = config.get("include_anime_quote")
+        if raw_include_quote is None or (isinstance(raw_include_quote, str) and raw_include_quote.strip() == ""):
+            self.include_anime_quote = self._body_has_quote_placeholder()
+        else:
+            self.include_anime_quote = _parse_bool_flag(raw_include_quote)
         self.max_items = parse_max_items(config.get("max_items", 10))
         self.report_url = config.get("report_url", "") or ""
 
@@ -113,15 +145,17 @@ class GenericWebhookNotifier(BaseNotifier):
 
     def render_content(self, training_info: Dict[str, Any], fetch_anime_quote: bool = True) -> str:
         """
-        渲染通知正文内容，不发起任何网络请求（默认允许按模板读取一言）。
-        预览接口调用时传入 fetch_anime_quote=False。
+        渲染通知正文内容，不发起任何网络请求。
+        预览接口调用时传入 fetch_anime_quote=False，将使用本地示例语录。
         """
         training_info = training_info if isinstance(training_info, dict) else {}
         if self.style in ("text", "markdown"):
-            return render_task_content(training_info, self.config, style=self.style)
+            context = self._build_context(training_info, fetch_anime_quote=fetch_anime_quote)
+            return self._render_builtin_content(training_info, context.get("anime_quote", ""))
 
         context = self._build_context(training_info, fetch_anime_quote=fetch_anime_quote)
         body = self._build_custom_body(context)
+        body = self._append_quote_to_custom_body(body, context.get("anime_quote", ""))
         if isinstance(body, dict) and "content" in body:
             return str(body.get("content", ""))
         if isinstance(body, str):
@@ -137,7 +171,7 @@ class GenericWebhookNotifier(BaseNotifier):
         return self.render_content(training_info, fetch_anime_quote=fetch_anime_quote)
 
     def preview_content(self, training_info: Dict[str, Any]) -> str:
-        """渲染纯预览内容，不发起任何网络请求。"""
+        """渲染纯预览内容，不发起任何网络请求并使用本地示例语录。"""
         return self.render_content(training_info, fetch_anime_quote=False)
 
     def _build_context(self, training_info: Dict[str, Any], fetch_anime_quote: bool = True) -> Dict[str, str]:
@@ -146,13 +180,209 @@ class GenericWebhookNotifier(BaseNotifier):
         self._last_training_info = training_info
         context = build_notification_context(training_info, self.config)
 
-        body_str = self.body_template if isinstance(self.body_template, str) else str(self.body_template)
-        if self.style == "custom" and "${anime_quote}" in body_str and fetch_anime_quote:
-            context["anime_quote"] = get_anime_quote()
+        needs_quote = False
+        if self.include_anime_quote:
+            if self.style in ("text", "markdown"):
+                needs_quote = True
+            elif self._body_has_quote_placeholder() or self._custom_body_has_content():
+                needs_quote = True
+
+        if needs_quote:
+            context["anime_quote"] = get_anime_quote() if fetch_anime_quote else SAMPLE_ANIME_QUOTE
         else:
             context["anime_quote"] = ""
 
         return context
+
+    def _body_has_quote_placeholder(self) -> bool:
+        return body_contains_anime_quote(self.body_template)
+
+    def _custom_body_has_content(self) -> bool:
+        """判断自定义 Body 是否包含字符串 content 字段（无 Body 时使用内置默认 content）。"""
+        if not self.body_template:
+            return True
+        if isinstance(self.body_template, dict):
+            return isinstance(self.body_template.get("content"), str)
+        if isinstance(self.body_template, str):
+            try:
+                parsed = json.loads(self.body_template)
+            except json.JSONDecodeError:
+                return True
+            if isinstance(parsed, dict):
+                return isinstance(parsed.get("content"), str)
+        return False
+
+    @staticmethod
+    def _append_quote_to_text(content: str, quote: str) -> str:
+        content = "" if content is None else str(content)
+        quote_text = str(quote or "").strip()
+        if not quote_text:
+            return content
+        return f"{content}\n\n{quote_text}" if content else quote_text
+
+    @staticmethod
+    def _format_markdown_quote(quote: str) -> str:
+        quote_text = str(quote or "").strip()
+        if not quote_text:
+            return ""
+        lines = [line.strip() for line in quote_text.splitlines() if line.strip()]
+        return "\n".join(f"> {line}" for line in lines)
+
+    def _get_body_content_template(self) -> str:
+        """从原 Body JSON 对象读取未替换变量的 content 模板。"""
+        template = self.body_template
+        if isinstance(template, str):
+            try:
+                template = json.loads(template)
+            except (json.JSONDecodeError, TypeError):
+                return ""
+        if not isinstance(template, dict):
+            return ""
+        content = template.get("content")
+        return content if isinstance(content, str) else ""
+
+    @staticmethod
+    def _clean_static_text(value: str) -> str:
+        cleaned = strip_emoji(value or "")
+        cleaned = cleaned.replace("\u200b", "").replace("\ufeff", "")
+        return re.sub(r"[ \t\u3000]+", " ", cleaned).strip()
+
+    @staticmethod
+    def _normalize_static_url(raw: str) -> str:
+        url = (raw or "").strip()
+        while url and url[-1] in ".,;:!?，。；：！？":
+            url = url[:-1]
+        for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+            while url.endswith(closing) and url.count(closing) > url.count(opening):
+                url = url[:-1]
+        return url
+
+    @classmethod
+    def _find_static_urls(cls, line: str) -> List[Any]:
+        matches = []
+        for match in _URL_PATTERN.finditer(line or ""):
+            url = cls._normalize_static_url(match.group(0))
+            if url and "${" not in url:
+                matches.append((match.start(), match.end(), url))
+        return matches
+
+    @staticmethod
+    def _contains_extraction_code(line: str) -> bool:
+        return any(marker in (line or "") for marker in _EXTRACTION_CODE_MARKERS)
+
+    @classmethod
+    def _extract_code_suffix(cls, suffix: str) -> str:
+        for marker in _EXTRACTION_CODE_MARKERS:
+            index = suffix.find(marker)
+            if index != -1:
+                code = suffix[index:].strip(" \t|｜-—")
+                for opening, closing in (("（", "）"), ("(", ")"), ("[", "]"), ("【", "】")):
+                    while code.endswith(closing) and code.count(closing) > code.count(opening):
+                        code = code[:-1].rstrip()
+                return code
+        return ""
+
+    @classmethod
+    def _is_static_label_line(cls, line: str) -> bool:
+        if not line or len(line) > 80:
+            return False
+        lowered = line.lower()
+        if "${" in line or "http://" in lowered or "https://" in lowered:
+            return False
+        if cls._contains_extraction_code(line):
+            return False
+        if _SEPARATOR_LINE_RE.match(line) or _SECTION_HEADER_RE.match(line):
+            return False
+        return bool(re.search(r"[A-Za-z0-9\u4e00-\u9fff]", line))
+
+    def _extract_static_link_block(self, existing_content: str = "") -> str:
+        """提取原 content 模板中的静态 http(s) 链接块，保留标签与提取码。"""
+        template = self._get_body_content_template()
+        if not template or not re.search(r"https?://", template, re.IGNORECASE):
+            return ""
+        if "\n" not in template and "\\n" in template:
+            template = (
+                template.replace("\\r\\n", "\n")
+                .replace("\\n", "\n")
+                .replace("\\r", "\n")
+            )
+
+        cleaned_lines = [self._clean_static_text(line) for line in template.splitlines()]
+        existing_urls = set()
+        for line in (existing_content or "").splitlines():
+            for _, _, url in self._find_static_urls(line):
+                existing_urls.add(url)
+
+        seen_urls = set()
+        used_indexes = set()
+        output_lines: List[str] = []
+        for index, line in enumerate(cleaned_lines):
+            if index in used_indexes or not line or "${" in line:
+                continue
+            url_matches = self._find_static_urls(line)
+            if not url_matches:
+                continue
+            for match_index, (start, end, url) in enumerate(url_matches):
+                if url in seen_urls:
+                    continue
+                seen_urls.add(url)
+                if url in existing_urls:
+                    continue
+
+                label = ""
+                if match_index == 0:
+                    prefix = self._clean_static_text(line[:start].strip(" \t|｜:：-—"))
+                    if prefix and self._is_static_label_line(prefix):
+                        label = prefix
+                if not label and match_index == 0:
+                    previous_index = index - 1
+                    if previous_index >= 0 and previous_index not in used_indexes:
+                        previous = cleaned_lines[previous_index]
+                        if self._is_static_label_line(previous):
+                            label = previous
+                            used_indexes.add(previous_index)
+                if label:
+                    output_lines.append(label)
+                output_lines.append(url)
+
+                code = self._extract_code_suffix(line[end:])
+                if code:
+                    output_lines.append(code)
+                else:
+                    next_index = index + 1
+                    if (
+                        next_index < len(cleaned_lines)
+                        and next_index not in used_indexes
+                        and "${" not in cleaned_lines[next_index]
+                        and self._contains_extraction_code(cleaned_lines[next_index])
+                    ):
+                        output_lines.append(cleaned_lines[next_index])
+                        used_indexes.add(next_index)
+            used_indexes.add(index)
+        return "\n".join(output_lines)
+
+    def _render_builtin_content(self, training_info: Dict[str, Any], quote: str) -> str:
+        content = render_task_content(training_info, self.config, style=self.style)
+        link_block = self._extract_static_link_block(content)
+        if link_block:
+            content = f"{content}\n\n{link_block}" if content else link_block
+        if not self.include_anime_quote:
+            return content
+        if self.style == "markdown":
+            quote_block = self._format_markdown_quote(quote)
+            if not quote_block:
+                return content
+            return f"{content}\n\n{quote_block}" if content else quote_block
+        return self._append_quote_to_text(content, quote)
+
+    def _append_quote_to_custom_body(self, body: Any, quote: str) -> Any:
+        if not self.include_anime_quote or self._body_has_quote_placeholder():
+            return body
+        if isinstance(body, dict) and isinstance(body.get("content"), str):
+            updated = dict(body)
+            updated["content"] = self._append_quote_to_text(body["content"], quote)
+            return updated
+        return body
 
     def _format_file_list(
         self,
@@ -232,12 +462,13 @@ class GenericWebhookNotifier(BaseNotifier):
                 info = getattr(self, "_last_training_info", None)
                 if not isinstance(info, dict):
                     info = self._training_info_from_context(context)
-            rendered = render_task_content(info, self.config, style=self.style)
+            rendered = self._render_builtin_content(info, context.get("anime_quote", ""))
             body_dict = self._load_body_structure()
             body_dict["content"] = rendered
             return json.dumps(body_dict, ensure_ascii=False)
 
         body_dict = self._build_custom_body(context)
+        body_dict = self._append_quote_to_custom_body(body_dict, context.get("anime_quote", ""))
         return json.dumps(body_dict, ensure_ascii=False)
 
     def _replace_variables(self, template: str, context: Dict[str, str]) -> str:

@@ -26,6 +26,8 @@
 
 - 新版界面新建任务的通用 Webhook 默认使用 `generic_webhook.style: text`（简洁文本），适合 QQ 等通过 Webhook 中转的纯文本推送；也可切换为 `markdown`（结构化 Markdown）或 `custom`（自定义 JSON）。
 - `text` 与 `markdown` 由 TaskNya 自动生成请求 Body 的 `content`，并保留原 JSON 中的其他字段（如 `umo`、`message_type`）；明细条数由 `generic_webhook.max_items` 控制，超出时合并为剩余条数提示，可选 `generic_webhook.report_url` 会作为报告链接输出。
+- 渲染或预览 `text` / `markdown` 时，会从原 Body JSON 的 `content` 模板中提取静态 `http(s)` 链接（含中文标签与附带提取码），去除 emoji、忽略含 `${...}` 变量的行并按链接去重，按原顺序展示在末尾、名言之前；`custom` 保持原模板行为不变。
+- 通用 Webhook 三种样式均支持 `generic_webhook.include_anime_quote`（界面“显示名言”开关）：`text` 在末尾追加一句，`markdown` 在末尾追加 `> ` 引用，`custom` 有 `${anime_quote}` 时在原位置替换、无占位符但含 `content` 且显式开启时追加在末尾。关闭时既不请求也不展示语录；旧配置未显式指定该字段时按原 `body` 是否包含 `${anime_quote}` 推断，包含占位符时切换样式会保持开启。合并后的单条通知只追加一次语录；预览使用本地示例，不联网。
 - `custom` 继续按原 `body` 模板执行 `${...}` 变量替换。旧配置未显式设置 `style` 时按 `custom` 处理，以保持原有消息格式兼容。
 
 ## 历史配置沿用

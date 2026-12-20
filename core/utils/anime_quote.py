@@ -8,12 +8,30 @@
 
 import logging
 import random
+import json
 from abc import ABC, abstractmethod
 from typing import Optional, Dict, Any
 
 import requests
 
 logger = logging.getLogger(__name__)
+
+# 预览使用的本地示例语录，不发起任何网络请求
+SAMPLE_ANIME_QUOTE = "人生就像一盒巧克力，你永远不知道下一颗是什么味道。"
+
+
+def body_contains_anime_quote(body: Any) -> bool:
+    """判断原始 body 模板中是否包含 ${anime_quote} 占位符。"""
+    if body is None:
+        return False
+    if isinstance(body, str):
+        return "${anime_quote}" in body
+    if isinstance(body, (dict, list)):
+        try:
+            return "${anime_quote}" in json.dumps(body, ensure_ascii=False, default=str)
+        except (TypeError, ValueError):
+            return "${anime_quote}" in str(body)
+    return "${anime_quote}" in str(body)
 
 
 class QuoteProvider(ABC):

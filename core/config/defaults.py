@@ -120,6 +120,7 @@ DEFAULT_CONFIG = {
         "url": "",
         "method": "POST",
         "style": "custom",  # custom / text / markdown
+        "include_anime_quote": True,  # 是否显示二次元语录（旧配置缺省时按 body 占位符推断）
         "max_items": 10,
         "report_url": "",
         "headers": {

@@ -1306,6 +1306,20 @@
                                             </div>
                                         </div>
                                     </div>
+                                    <div class="row">
+                                        <div class="col-md-6">
+                                            <div class="form-check form-switch mb-3">
+                                                <input type="checkbox" class="form-check-input" id="generic_webhook_include_anime_quote"
+                                                    name="generic_webhook.include_anime_quote"
+                                                    {% if config.generic_webhook.include_anime_quote %}checked{% endif %}>
+                                                <label class="form-check-label" for="generic_webhook_include_anime_quote">显示名言</label>
+                                                <div class="form-text">
+                                                    关闭时不请求也不展示语录；简洁文本在末尾追加一句，Markdown 在末尾追加引用；
+                                                    自定义 JSON 有 ${anime_quote} 时在原位置替换，无占位符且含 content 时可追加在末尾。
+                                                </div>
+                                            </div>
+                                        </div>
+                                    </div>
 
                                     <!-- 请求头编辑器 -->
                                     <div class="mb-3" id="custom_body_section">
@@ -1844,7 +1858,18 @@
                 }
                 try {
                     const obj = JSON.parse(json);
-                    const replaced = replaceVarsInObj(obj, SAMPLE_VARIABLES);
+                    const quoteToggle = document.getElementById('generic_webhook_include_anime_quote');
+                    const includeQuote = !quoteToggle || quoteToggle.checked;
+                    const sampleVars = Object.assign({}, SAMPLE_VARIABLES);
+                    if (!includeQuote) sampleVars.anime_quote = '';
+                    const replaced = replaceVarsInObj(obj, sampleVars);
+                    if (includeQuote && json.indexOf('${anime_quote}') === -1 &&
+                        replaced && typeof replaced === 'object' && !Array.isArray(replaced) &&
+                        typeof replaced.content === 'string') {
+                        replaced.content = replaced.content
+                            ? replaced.content + '\n\n' + SAMPLE_VARIABLES.anime_quote
+                            : SAMPLE_VARIABLES.anime_quote;
+                    }
                     // 提取纯文本预览（寻找常见内容字段）
                     const content = replaced.content || replaced.text || replaced.message || replaced.body || JSON.stringify(replaced, null, 2);
                     document.getElementById('genericWebhookPreview').textContent = typeof content === 'string' ? content : JSON.stringify(content, null, 2);
@@ -1927,6 +1952,10 @@
                 const rawEditor = document.getElementById('genericWebhookBodyRaw');
                 if (rawEditor) {
                     rawEditor.addEventListener('input', updateJsonPreview);
+                }
+                const includeQuoteToggle = document.getElementById('generic_webhook_include_anime_quote');
+                if (includeQuoteToggle) {
+                    includeQuoteToggle.addEventListener('change', updateJsonPreview);
                 }
 
                 // 初始化预览
