@@ -3,11 +3,11 @@
 # 适用于：定期同步项目状态，通知团队成员项目进展
 
 generic_webhook:
-  body: "{\n  \"content\": \"=== 项目状态同步 ===\\n\\n项目: <YOUR_PROJECT_NAME>\\\
-    n状态: ${detail}\\n负责人: <YOUR_PROJECT_LEADER>\\n截止日期: <YOUR_DEADLINE>\\\
-    n\\n需要关注:\\n<YOUR_ATTENTION_TASKS>\\n\\n${anime_quote}\\n————————————\\\
-    n来自 TaskNya 自动同步\",\n  \"umo\": \"<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>\",\n\
-    \  \"message_type\": \"text\"\n}"
+  # 使用简洁文本渲染；保留原 JSON 结构，仅替换 content 字段
+  style: text
+  max_items: 10
+  report_url: ''
+  body: '{"content": "", "umo": "<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>", "message_type": "text"}'
   enabled: true
   headers:
     Authorization: Bearer <YOUR_API_TOKEN>

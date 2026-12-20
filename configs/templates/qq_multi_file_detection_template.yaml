@@ -3,11 +3,11 @@
 # 适用于：监控目录变化，检测文件新增、删除、修改事件
 
 generic_webhook:
-  body: "{\n  \"content\": \"=== 目录监控通知 ===\\n\\n项目: ${project_name}\\\
-    n\\n变化统计: ${report_summary}\\n\\n文件变更:\\n${report_change_list}\\\
-    n\\n建议操作: ${report_actions}\\n\\n监控目录: <YOUR_WATCH_DIR>\\n\\n${anime_quote}\\\
-    n————————————\\nTaskNya 目录监控\",\n  \"umo\": \"<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>\",\n\
-    \  \"message_type\": \"text\"\n}"
+  # 使用简洁文本渲染；保留原 JSON 结构，仅替换 content 字段
+  style: text
+  max_items: 10
+  report_url: ''
+  body: '{"content": "", "umo": "<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>", "message_type": "text"}'
   enabled: true
   headers:
     Authorization: Bearer <YOUR_API_TOKEN>

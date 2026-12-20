@@ -3,10 +3,11 @@
 # 适用于：通过 API 端点被动触发通知，适合集成到 CI/CD 流水线
 
 generic_webhook:
-  body: "{\n  \"content\": \"=== API 触发通知 ===\\n\\n项目: ${project_name}\\\
-    n\\n触发消息: ${detail}\\n\\n触发方式: API 被动触发\\n监听端口: <YOUR_API_PORT>\\\
-    n\\n${anime_quote}\\n————————————\\nTaskNya API 触发\",\n  \"umo\": \"<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>\",\n\
-    \  \"message_type\": \"text\"\n}"
+  # 使用简洁文本渲染；保留原 JSON 结构，仅替换 content 字段
+  style: text
+  max_items: 10
+  report_url: ''
+  body: '{"content": "", "umo": "<YOUR_BOT_NAME>:GroupMessage:<YOUR_GROUP_ID>", "message_type": "text"}'
   enabled: true
   headers:
     Authorization: Bearer <YOUR_API_TOKEN>

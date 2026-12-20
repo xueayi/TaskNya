@@ -23,8 +23,12 @@ var/
 *.egg-info/
 .installed.cfg
 *.egg
+.pytest_cache/
+.coverage
+htmlcov/
 
 # Virtual Environment
+.venv/
 venv/
 ENV/
 
@@ -34,18 +38,26 @@ ENV/
 *.swp
 *.swo
 
-# Logs
+# Logs and local runtime data
 logs/
 *.log
-
-# Local config
-configs/*
-!configs/default.yaml
-
-# Monitor targets
+data/
 monitor_targets/
+
+# Local configs and secrets: exclude everything under configs, keep example templates
+configs/*
+!configs/templates/
+!configs/templates/**
+!configs/*.example.yaml
+!configs/*.example.yml
+!configs/*.sample.yaml
+!configs/*.sample.yml
+.env
+.env.*
+*.pem
+*.key
 
 # Docker
 Dockerfile
 docker-compose.yml
-.dockerignore 
+.dockerignore

@@ -137,6 +137,16 @@
                                         </div>
                                         <div class="col-md-6">
                                             <div class="mb-3">
+                                                <label class="form-label">条件组合模式</label>
+                                                <select class="form-select" name="monitor.condition_mode">
+                                                    <option value="single" {% if config.monitor.condition_mode == 'single' %}selected{% endif %}>单条件</option>
+                                                    <option value="or" {% if config.monitor.condition_mode == 'or' %}selected{% endif %}>任一满足</option>
+                                                    <option value="and" {% if config.monitor.condition_mode == 'and' %}selected{% endif %}>全部满足</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-6">
+                                            <div class="mb-3">
                                                 <label class="form-label">检查间隔</label>
                                                 <div class="input-group">
                                                     <span class="input-group-text"><i class="bi bi-clock"></i></span>
@@ -421,8 +431,36 @@
                                     </button>
                                 </div>
                                 <div class="card-body">
+                                    <div class="row mb-3">
+                                        <div class="col-md-4">
+                                            <label class="form-label">目录来源</label>
+                                            <select class="form-select" name="monitor.check_directory_source">
+                                                <option value="path" {% if config.monitor.check_directory_source == 'path' %}selected{% endif %}>本地路径</option>
+                                                <option value="webdav" {% if config.monitor.check_directory_source == 'webdav' %}selected{% endif %}>WebDAV</option>
+                                            </select>
+                                        </div>
+                                        <div class="col-md-8">
+                                            <label class="form-label">WebDAV 地址</label>
+                                            <input type="text" class="form-control" name="monitor.webdav_url"
+                                                value="{{ config.monitor.webdav_url or '' }}"
+                                                placeholder="https://dav.example.com/remote.php/dav/files/user/">
+                                        </div>
+                                    </div>
+                                    <div class="row mb-3">
+                                        <div class="col-md-4">
+                                            <label class="form-label">WebDAV 用户名</label>
+                                            <input type="text" class="form-control" name="monitor.webdav_username"
+                                                value="{{ config.monitor.webdav_username or '' }}">
+                                        </div>
+                                        <div class="col-md-4">
+                                            <label class="form-label">WebDAV 密码</label>
+                                            <input type="password" class="form-control" name="monitor.webdav_password"
+                                                value="{{ config.monitor.webdav_password or '' }}"
+                                                placeholder="已保存时显示 ***">
+                                        </div>
+                                    </div>
                                     <div class="mb-3">
-                                        <label class="form-label">监控目录路径</label>
+                                        <label class="form-label">监控目录路径（WebDAV 时为相对远程根的路径）</label>
                                         <div class="input-group">
                                             <span class="input-group-text"><i class="bi bi-folder"></i></span>
                                             <input type="text" class="form-control" name="monitor.check_directory_path"
@@ -484,8 +522,8 @@
                                                 <div class="form-check form-switch pt-2">
                                                     <input type="checkbox" class="form-check-input"
                                                         id="continuous_mode_switch"
-                                                        name="monitor.check_directory_continuous_mode" {% if
-                                                        config.monitor.check_directory_continuous_mode %}checked{% endif
+                                                        name="monitor.continuous_mode" {% if
+                                                        config.monitor.continuous_mode %}checked{% endif
                                                         %}>
                                                     <label class="form-check-label" for="continuous_mode_switch">
                                                         <i class="bi bi-arrow-repeat"></i> 持续监控模式
@@ -647,7 +685,7 @@
                                                 <label class="form-label">认证 Token（可选）</label>
                                                 <div class="input-group">
                                                     <span class="input-group-text"><i class="bi bi-key"></i></span>
-                                                    <input type="text" class="form-control" name="monitor.check_api_auth_token"
+                                                    <input type="password" class="form-control" name="monitor.check_api_auth_token"
                                                         value="{{ config.monitor.check_api_auth_token }}" placeholder="留空则不验证">
                                                 </div>
                                                 <div class="form-text">请求需携带 <code>Authorization: Bearer &lt;token&gt;</code></div>
@@ -927,7 +965,6 @@
                                             </div>
                                         </div>
                                     </div>
-
                                     <div class="mb-3">
                                         <label class="form-label">页脚信息</label>
                                         <input type="text" class="form-control" name="webhook.footer"
@@ -1243,6 +1280,33 @@
                                         </div>
                                     </div>
 
+                                    <div class="row">
+                                        <div class="col-md-3">
+                                            <div class="mb-3">
+                                                <label class="form-label">消息样式</label>
+                                                <select class="form-select" name="generic_webhook.style">
+                                                    <option value="custom" {% if config.generic_webhook.style == 'custom' %}selected{% endif %}>自定义 JSON</option>
+                                                    <option value="text" {% if config.generic_webhook.style == 'text' %}selected{% endif %}>纯文本</option>
+                                                    <option value="markdown" {% if config.generic_webhook.style == 'markdown' %}selected{% endif %}>Markdown</option>
+                                                </select>
+                                            </div>
+                                        </div>
+                                        <div class="col-md-3">
+                                            <div class="mb-3">
+                                                <label class="form-label">最大条目数</label>
+                                                <input type="number" class="form-control" min="1" name="generic_webhook.max_items"
+                                                    value="{{ config.generic_webhook.max_items }}">
+                                            </div>
+                                        </div>
+                                        <div class="col-md-6">
+                                            <div class="mb-3">
+                                                <label class="form-label">报告链接</label>
+                                                <input type="text" class="form-control" name="generic_webhook.report_url"
+                                                    value="{{ config.generic_webhook.report_url or '' }}">
+                                            </div>
+                                        </div>
+                                    </div>
+
                                     <!-- 请求头编辑器 -->
                                     <div class="mb-3" id="custom_body_section">
                                         <label class="form-label">请求头</label>
@@ -1309,12 +1373,12 @@
                                         <!-- 原始 JSON 模式 -->
                                         <div id="jsonRawEditor" style="display:none;">
                                             <textarea class="form-control" id="genericWebhookBodyRaw" name="generic_webhook.body" rows="6"
-                                                placeholder='{"content": "项目 ${project_name} 已完成，耗时 ${duration}"}'>{{ config.generic_webhook.body }}</textarea>
+                                                placeholder='{"content": "项目 ${project_name} 已完成，耗时 ${duration}"}'>{{ config.generic_webhook.body if config.generic_webhook.body is string else (config.generic_webhook.body | tojson if config.generic_webhook.body else '') }}</textarea>
                                         </div>
 
                                         <!-- 隐藏字段，字段编辑器模式下存储序列化后的 JSON -->
                                         <input type="hidden" id="genericWebhookBodyHidden" name="generic_webhook.body"
-                                            value="{{ config.generic_webhook.body }}">
+                                            value="{{ config.generic_webhook.body if config.generic_webhook.body is string else (config.generic_webhook.body | tojson if config.generic_webhook.body else '') }}">
 
                                         <div class="form-text">
                                             <a href="https://github.com/xueayi/TaskNya/blob/main/docs/inline_variables.md" target="_blank">查看可用变量说明 &rarr;</a>
@@ -1603,15 +1667,18 @@
                 }
             }
 
-            function addHeaderField(key, value) {
+            function addHeaderField(key, value, valueType) {
                 key = key || '';
-                value = value || '';
+                const type = valueType || 'string';
+                if (value === null || value === undefined) value = '';
+                const displayValue = typeof value === 'string' ? value : String(value);
                 const container = document.getElementById('headersFieldRows');
                 const row = document.createElement('div');
-                row.className = 'input-group input-group-sm mb-1';
+                row.className = 'input-group input-group-sm mb-1 header-field-row';
+                row.dataset.valueType = type;
                 row.innerHTML = `
                     <input type="text" class="form-control" placeholder="Header Name" value="${escapeHtml(key)}" onchange="syncHeaderFields()" style="max-width: 35%;">
-                    <input type="text" class="form-control" placeholder="Header Value" value="${escapeHtml(value)}" onchange="syncHeaderFields()">
+                    <input type="text" class="form-control" placeholder="Header Value" value="${escapeHtml(displayValue)}" onchange="syncHeaderFields()" title="类型: ${escapeHtml(type)}">
                     <button type="button" class="btn btn-outline-danger" onclick="this.parentElement.remove(); syncHeaderFields();">
                         <i class="bi bi-x-lg"></i>
                     </button>
@@ -1621,13 +1688,13 @@
             }
 
             function buildHeadersFromFields() {
-                const rows = document.querySelectorAll('#headersFieldRows .input-group');
+                const rows = document.querySelectorAll('#headersFieldRows .header-field-row');
                 const obj = {};
                 rows.forEach(row => {
                     const inputs = row.querySelectorAll('input[type="text"]');
                     const k = inputs[0].value.trim();
-                    const v = inputs[1].value;
-                    if (k) obj[k] = v;
+                    const valueType = row.dataset.valueType || 'string';
+                    if (k) obj[k] = parseJsonFieldValue(inputs[1].value, valueType);
                 });
                 return JSON.stringify(obj, null, 2);
             }
@@ -1642,7 +1709,17 @@
                 container.innerHTML = '';
                 if (typeof obj === 'object' && obj !== null && !Array.isArray(obj)) {
                     Object.entries(obj).forEach(([k, v]) => {
-                        addHeaderField(k, typeof v === 'string' ? v : JSON.stringify(v));
+                        if (typeof v === 'string') {
+                            addHeaderField(k, v, 'string');
+                        } else if (v === null) {
+                            addHeaderField(k, 'null', 'null');
+                        } else if (typeof v === 'number') {
+                            addHeaderField(k, String(v), 'number');
+                        } else if (typeof v === 'boolean') {
+                            addHeaderField(k, v ? 'true' : 'false', 'boolean');
+                        } else {
+                            addHeaderField(k, JSON.stringify(v), 'json');
+                        }
                     });
                 }
             }
@@ -1669,15 +1746,18 @@
                 updateJsonPreview();
             }
 
-            function addJsonField(key, value) {
+            function addJsonField(key, value, valueType) {
                 key = key || '';
-                value = value || '';
+                const type = valueType || 'string';
+                if (value === null || value === undefined) value = '';
+                const displayValue = typeof value === 'string' ? value : String(value);
                 const container = document.getElementById('jsonFieldRows');
                 const row = document.createElement('div');
-                row.className = 'input-group input-group-sm mb-1';
+                row.className = 'input-group input-group-sm mb-1 json-field-row';
+                row.dataset.valueType = type;
                 row.innerHTML = `
                     <input type="text" class="form-control" placeholder="key" value="${escapeHtml(key)}" onchange="syncJsonFields()" style="max-width: 35%;">
-                    <input type="text" class="form-control" placeholder="value（支持 \${var} 变量）" value="${escapeHtml(value)}" onchange="syncJsonFields()">
+                    <input type="text" class="form-control" placeholder="value（支持 \${var} 变量）" value="${escapeHtml(displayValue)}" onchange="syncJsonFields()" title="类型: ${escapeHtml(type)}">
                     <button type="button" class="btn btn-outline-danger" onclick="this.parentElement.remove(); syncJsonFields();">
                         <i class="bi bi-x-lg"></i>
                     </button>
@@ -1690,14 +1770,41 @@
                 return String(str).replace(/&/g, '&amp;').replace(/"/g, '&quot;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
             }
 
+            function parseJsonFieldValue(raw, valueType) {
+                if (valueType === 'string') return raw;
+                if (valueType === 'number') {
+                    const trimmed = raw.trim();
+                    if (trimmed === '') return raw;
+                    const num = Number(trimmed);
+                    return Number.isNaN(num) ? raw : num;
+                }
+                if (valueType === 'boolean') {
+                    const lowered = raw.trim().toLowerCase();
+                    if (lowered === 'true') return true;
+                    if (lowered === 'false') return false;
+                    return raw;
+                }
+                if (valueType === 'null') {
+                    return raw.trim().toLowerCase() === 'null' ? null : raw;
+                }
+                if (valueType === 'json') {
+                    try { return JSON.parse(raw); } catch (e) { return raw; }
+                }
+                return raw;
+            }
+
             function buildJsonFromFields() {
-                const rows = document.querySelectorAll('#jsonFieldRows .input-group');
+                const rows = document.querySelectorAll('#jsonFieldRows .json-field-row');
                 const obj = {};
                 rows.forEach(row => {
                     const inputs = row.querySelectorAll('input[type="text"]');
                     const k = inputs[0].value.trim();
-                    const v = inputs[1].value.replace(/\\n/g, '\n');
-                    if (k) obj[k] = v;
+                    const valueType = row.dataset.valueType || 'string';
+                    let v = inputs[1].value;
+                    if (valueType === 'string') {
+                        v = v.replace(/\\n/g, '\n');
+                    }
+                    if (k) obj[k] = parseJsonFieldValue(v, valueType);
                 });
                 return JSON.stringify(obj, null, 2);
             }
@@ -1713,7 +1820,17 @@
                 container.innerHTML = '';
                 if (typeof obj === 'object' && obj !== null) {
                     Object.entries(obj).forEach(([k, v]) => {
-                        addJsonField(k, typeof v === 'string' ? v.replace(/\n/g, '\\n') : JSON.stringify(v));
+                        if (typeof v === 'string') {
+                            addJsonField(k, v.replace(/\n/g, '\\n'), 'string');
+                        } else if (v === null) {
+                            addJsonField(k, 'null', 'null');
+                        } else if (typeof v === 'number') {
+                            addJsonField(k, String(v), 'number');
+                        } else if (typeof v === 'boolean') {
+                            addJsonField(k, v ? 'true' : 'false', 'boolean');
+                        } else {
+                            addJsonField(k, JSON.stringify(v), 'json');
+                        }
                     });
                 }
             }
@@ -1786,11 +1903,14 @@
 
                 // 初始化 JSON 编辑器
                 try {
-                    const bodyObj = JSON.parse(INITIAL_WEBHOOK_BODY);
+                    let bodyObj = INITIAL_WEBHOOK_BODY;
+                    if (typeof bodyObj === 'string') {
+                        bodyObj = JSON.parse(bodyObj);
+                    }
                     populateFieldsFromJson(bodyObj);
                 } catch (e) {
                     if (INITIAL_WEBHOOK_BODY) {
-                        addJsonField('content', INITIAL_WEBHOOK_BODY);
+                        addJsonField('content', INITIAL_WEBHOOK_BODY, 'string');
                     }
                 }
                 updateJsonPreview();
@@ -1874,6 +1994,7 @@
             document.addEventListener('DOMContentLoaded', function () {
                 const initialStatus = '{{ initial_status }}';
                 updateStatusBadge(initialStatus);
+                updateMonitorStatus(initialStatus);
 
                 // 监听模态框关闭事件，确保移除 backdrop
                 document.querySelectorAll('.modal').forEach(modal => {

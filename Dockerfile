@@ -20,7 +20,7 @@ RUN pip install --no-cache-dir -r requirements.txt
 COPY . /app
 
 # 创建必要的目录
-RUN mkdir -p /app/logs /app/configs /app/monitor_targets
+RUN mkdir -p /app/logs /app/configs /app/monitor_targets /app/data
 
 # 设置环境变量
 ENV PYTHONUNBUFFERED=1
@@ -30,13 +30,14 @@ ENV PYTHONPATH=/app
 ENV TASKNYA_HOST=0.0.0.0
 ENV TASKNYA_PORT=9870
 ENV TASKNYA_DEBUG=0
+ENV TASKNYA_DATA_DIR=/app/data
 
 # 暴露端口
 EXPOSE 9870
 
 # 健康检查
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD python -c "import requests; requests.get('http://localhost:9870/')" || exit 1
+    CMD python -c "import requests; requests.get('http://localhost:9870/', timeout=5).raise_for_status()" || exit 1
 
 # 启动命令
 CMD ["python", "webui.py"]

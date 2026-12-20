@@ -74,7 +74,7 @@ while [[ $# -gt 0 ]]; do
             shift
             ;;
         --message)
-            MESSAGE="--message $2"
+            MESSAGE="$2"
             shift 2
             ;;
         --port)
@@ -98,16 +98,19 @@ if [ -z "$CONFIG" ] && [ -z "$TRIGGER" ]; then
     CONFIG=$(select_config)
 fi
 
-# 构建命令
-CMD="$PYTHON_BIN main.py"
+# 构建命令（数组形式保留参数中的空格与特殊字符）
+CMD=("$PYTHON_BIN" "main.py")
 if [ -n "$CONFIG" ]; then
-    CMD="$CMD --config $CONFIG"
+    CMD+=("--config" "$CONFIG")
 fi
 if [ -n "$TRIGGER" ]; then
-    CMD="$CMD $TRIGGER"
+    CMD+=("$TRIGGER")
 fi
 if [ -n "$MESSAGE" ]; then
-    CMD="$CMD $MESSAGE"
+    CMD+=("--message" "$MESSAGE")
+fi
+if [ -n "$PORT" ]; then
+    CMD+=("--port" "$PORT")
 fi
 
 # 打印摘要并启动
@@ -115,6 +118,7 @@ if [ -n "$CONFIG" ]; then
     print_summary "$CONFIG" "$PORT"
 fi
 
-echo "执行: $CMD"
+printf '执行:'
+printf ' %q' "${CMD[@]}"
 echo ""
-exec $CMD
+exec "${CMD[@]}"

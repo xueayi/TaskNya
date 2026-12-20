@@ -2,17 +2,33 @@
 """
 目录监控模块（多文件感知）
 
-递归监控指定目录中的文件变化，支持二次确认和报告生成。
+递归监控指定目录中的文件变化，支持本地目录（含 WebDAV 挂载）与原生只读
+WebDAV，使用 SQLite 本地持久化索引、增量扫描与稳定二次确认。
 """
 
-import os
-import time
+import hashlib
+import json
 import logging
-from datetime import datetime
-from typing import Tuple, Optional, Dict, Any, List, Set
+import os
+import re
+import time
 from dataclasses import dataclass, field
+from datetime import datetime
+from typing import Any, Dict, Iterable, List, Optional, Set, Tuple
 
 from core.monitor.base import BaseMonitor
+from core.monitor.file_source import (
+    DirRecord,
+    LocalFileSource,
+    ScanResult,
+    SourceEntry,
+    SourceError,
+    SourceNotFound,
+    StatInfo,
+    WebDAVFileSource,
+    normalize_rel_path,
+)
+from core.monitor.source_index import SourceIndex, get_data_dir, make_index_path
 
 logger = logging.getLogger(__name__)
 
@@ -20,33 +36,36 @@ logger = logging.getLogger(__name__)
 @dataclass
 class FileInfo:
     """文件信息"""
+
     path: str
     name: str
     size: int
     mtime: float
     is_dir: bool
-    
+
     @property
     def mtime_str(self) -> str:
         """格式化的修改时间"""
         return datetime.fromtimestamp(self.mtime).strftime("%Y-%m-%d %H:%M:%S")
-    
+
     @property
     def size_str(self) -> str:
         """格式化的文件大小"""
         if self.is_dir:
             return "<目录>"
-        for unit in ['B', 'KB', 'MB', 'GB']:
-            if self.size < 1024:
-                return f"{self.size:.1f} {unit}"
-            self.size /= 1024
-        return f"{self.size:.1f} TB"
+        size = float(self.size)
+        for unit in ["B", "KB", "MB", "GB"]:
+            if size < 1024:
+                return "%.1f %s" % (size, unit)
+            size /= 1024
+        return "%.1f TB" % size
 
 
 @dataclass
 class FileChange:
     """文件变化信息"""
-    change_type: str  # "added", "removed", "modified"
+
+    change_type: str
     file_info: FileInfo
     suggested_action: str = ""
 
@@ -54,369 +73,963 @@ class FileChange:
 @dataclass
 class DirectorySnapshot:
     """目录快照"""
+
     scan_time: datetime
     files: Dict[str, FileInfo] = field(default_factory=dict)
+
+
+@dataclass
+class _PendingItem:
+    change: FileChange
+    signature: Tuple[Any, ...]
+    first_seen: float
+    last_seen: float
+
+
+def _extract_config(config: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
+    if not isinstance(config, dict):
+        return {}, {}
+    nested = config.get("monitor")
+    if isinstance(nested, dict):
+        return nested, config
+    return config, config
+
+
+def _parse_delay(value: Any, default: float) -> float:
+    if value is None or value == "":
+        return float(default)
+    if isinstance(value, (int, float)):
+        return max(0.0, float(value))
+    text = str(value).strip()
+    try:
+        return max(0.0, float(text))
+    except (TypeError, ValueError):
+        pass
+    simple_seconds = re.match(r"^(\d+(?:\.\d+)?)\s*s$", text, re.IGNORECASE)
+    if simple_seconds:
+        return max(0.0, float(simple_seconds.group(1)))
+    try:
+        from core.utils.time_parser import parse_time_to_seconds
+
+        return max(0.0, float(parse_time_to_seconds(text)))
+    except Exception:
+        return float(default)
+
+
+def _normalize_keywords(keywords: Any) -> List[str]:
+    if not keywords:
+        return []
+    if isinstance(keywords, str):
+        keywords = [keywords]
+    result: List[str] = []
+    for keyword in keywords:
+        if keyword is None:
+            continue
+        text = str(keyword)
+        if text:
+            result.append(text)
+    return result
+
+
+def _parent_of(path: str) -> str:
+    if not path or "/" not in path:
+        return ""
+    return path.rsplit("/", 1)[0]
+
+
+def _path_has_pending(dir_path: str, pending_paths: Set[str]) -> bool:
+    if not pending_paths:
+        return False
+    if not dir_path:
+        return True
+    prefix = dir_path + "/"
+    for path in pending_paths:
+        if path == dir_path or path.startswith(prefix):
+            return True
+    return False
 
 
 class DirectoryMonitor(BaseMonitor):
     """
     目录监控器（多文件感知）
-    
-    递归扫描目录变化，支持二次确认和报告生成。
-    
-    Attributes:
-        scan_path (str): 扫描路径
-        include_folders (bool): 是否检测文件夹变化
-        exclude_keywords (list): 排除路径关键词
-        report_path (str): 报告保存路径
-        recheck_delay (int): 二次检查延迟秒数
-        action_keywords (dict): 操作建议关键词组
+
+    支持本地路径、WebDAV 挂载路径与原生只读 WebDAV，提供增量扫描、
+    SQLite 持久化索引、按大小与 mtime 的逐项稳定确认和合并报告。
     """
-    
+
     def __init__(self, config: Dict[str, Any]):
-        """
-        初始化目录监控器
-        
-        Args:
-            config: monitor 配置字典
-        """
-        self._enabled = config.get('check_directory_enabled', False)
-        self.scan_path = config.get('check_directory_path', '')
-        self.include_folders = config.get('check_directory_include_folders', False)
-        self.exclude_keywords = config.get('check_directory_exclude_keywords', [])
-        self.report_path = config.get('check_directory_report_path', None)
-        try:
-            self.recheck_delay = int(config.get('check_directory_recheck_delay', 5))
-        except (ValueError, TypeError):
-            self.recheck_delay = 5
-        self.action_keywords = config.get('check_directory_action_keywords', {})
+        """初始化目录监控器。"""
+        monitor_cfg, root_cfg = _extract_config(config)
+        self._config = monitor_cfg
+        self._enabled = bool(monitor_cfg.get("check_directory_enabled", False))
+        self.scan_path = monitor_cfg.get("check_directory_path", "") or ""
+        if not isinstance(self.scan_path, str):
+            self.scan_path = str(self.scan_path)
+
+        source_raw = str(monitor_cfg.get("check_directory_source", "path") or "path").strip().lower()
+        if source_raw in ("local", "filesystem", "fs"):
+            source_raw = "path"
+        elif source_raw in ("dav", "web_dav"):
+            source_raw = "webdav"
+        self.source_type = source_raw
+
+        self.webdav_url = (
+            monitor_cfg.get("webdav_url")
+            or monitor_cfg.get("check_directory_webdav_url")
+            or ""
+        )
+        if not isinstance(self.webdav_url, str):
+            self.webdav_url = str(self.webdav_url)
+        self.webdav_username = (
+            monitor_cfg.get("webdav_username")
+            or monitor_cfg.get("check_directory_webdav_username")
+            or ""
+        )
+        self.webdav_password = (
+            monitor_cfg.get("webdav_password")
+            or monitor_cfg.get("check_directory_webdav_password")
+            or ""
+        )
+        if self.source_type == "path" and self.scan_path.startswith(("http://", "https://")):
+            self.source_type = "webdav"
+            if not self.webdav_url:
+                self.webdav_url = self.scan_path
+            self.scan_path = ""
+
+        self.include_folders = bool(monitor_cfg.get("check_directory_include_folders", False))
+        self.exclude_keywords = _normalize_keywords(
+            monitor_cfg.get("check_directory_exclude_keywords", [])
+        )
+        report_raw = monitor_cfg.get("check_directory_report_path", None)
+        if report_raw is None or report_raw == "":
+            self.report_path = None
+        else:
+            self.report_path = str(report_raw)
+        self.recheck_delay = _parse_delay(
+            monitor_cfg.get("check_directory_recheck_delay", 60), 60.0
+        )
+        self.action_keywords = monitor_cfg.get("check_directory_action_keywords", {})
         if not isinstance(self.action_keywords, dict):
             self.action_keywords = {}
-        
-        # 检测类型开关
-        self.detect_added = config.get('check_directory_detect_added', True)
-        self.detect_removed = config.get('check_directory_detect_removed', True)
-        self.detect_modified = config.get('check_directory_detect_modified', False)
-        
-        # 持续监控模式：触发通知后继续运行
-        self.continuous_mode = config.get('check_directory_continuous_mode', False)
-        
-        # 状态
-        self._last_snapshot: Optional[DirectorySnapshot] = None
+
+        self.detect_added = bool(monitor_cfg.get("check_directory_detect_added", True))
+        self.detect_removed = bool(monitor_cfg.get("check_directory_detect_removed", True))
+        self.detect_modified = bool(monitor_cfg.get("check_directory_detect_modified", False))
+        self.continuous_mode = bool(monitor_cfg.get("check_directory_continuous_mode", False))
+
+        self.task_id = str(
+            monitor_cfg.get("task_id") or root_cfg.get("task_id") or "default"
+        )
+        self.data_dir = get_data_dir()
+        self.index_path = make_index_path(self.task_id, self.data_dir)
+        self._index = SourceIndex(self.task_id, self.data_dir)
+
+        default_workers = 8 if self.source_type == "webdav" else 1
+        try:
+            raw_workers = monitor_cfg.get("check_directory_max_workers")
+            self.max_workers = max(
+                1, min(32, int(raw_workers if raw_workers is not None else default_workers))
+            )
+        except (TypeError, ValueError):
+            self.max_workers = default_workers
+        default_batch = 16 if self.source_type == "webdav" else 64
+        try:
+            raw_batch = monitor_cfg.get("check_directory_batch_size")
+            self.batch_size = max(
+                1, int(raw_batch if raw_batch is not None else default_batch)
+            )
+        except (TypeError, ValueError):
+            self.batch_size = default_batch
+        self.full_verify_interval = _parse_delay(
+            monitor_cfg.get("check_directory_full_verify_interval", 300), 300.0
+        )
+        self.watch_enabled = bool(monitor_cfg.get("check_directory_watch", True))
+        try:
+            self.webdav_timeout = max(
+                0.1, float(monitor_cfg.get("webdav_timeout", 15.0) or 15.0)
+            )
+        except (TypeError, ValueError):
+            self.webdav_timeout = 15.0
+
+        self._runtime_source = None
+        self._source_identity: Optional[str] = None
+
+        self._snapshot_cache: Optional[DirectorySnapshot] = None
         self._pending_changes: Optional[List[FileChange]] = None
         self._pending_timestamp: Optional[float] = None
+        self._pending: Dict[Tuple[str, str], _PendingItem] = {}
         self._initialized = False
-        self._last_report_data: Optional[Dict[str, Any]] = None  # 用于通知变量
-    
+        self._baseline_ready = False
+        self._recovering = False
+        self._had_error = False
+        self._status = "initializing"
+        self._scanned_count = 0
+        self._last_full_verify = 0.0
+        self._audit_interval = self.full_verify_interval
+        self._root_identity: Optional[str] = None
+        self._source_error: Optional[str] = None
+        self._last_report_data: Optional[Dict[str, Any]] = None
+
     @property
     def name(self) -> str:
         return "目录监控"
-    
+
     @property
     def enabled(self) -> bool:
         return self._enabled
-    
+
+    @property
+    def status(self) -> str:
+        return self._status
+
+    @property
+    def pending_count(self) -> int:
+        return len(self._pending)
+
+    @property
+    def scanned_count(self) -> int:
+        return self._scanned_count
+
+    @property
+    def last_error(self) -> Optional[str]:
+        return self._source_error
+
+    @property
+    def _last_snapshot(self) -> Optional[DirectorySnapshot]:
+        if self._snapshot_cache is None and self._baseline_ready:
+            self._snapshot_cache = self._snapshot_from_index()
+        return self._snapshot_cache
+
+    @_last_snapshot.setter
+    def _last_snapshot(self, value: Optional[DirectorySnapshot]):
+        self._snapshot_cache = value
+
+    # ------------------------------------------------------------------
+    # 运行时构建
+    # ------------------------------------------------------------------
+    def _report_file_path(self) -> str:
+        if self.report_path:
+            return self.report_path
+        raw_task_id = str(self.task_id).strip() if self.task_id not in (None, "") else "default"
+        safe = re.sub(r"[^A-Za-z0-9_.-]+", "_", raw_task_id).strip("._-") or "task"
+        if safe != raw_task_id or len(safe) > 100:
+            digest = hashlib.sha1(raw_task_id.encode("utf-8")).hexdigest()[:8]
+            safe = "%s_%s" % (safe[:80], digest)
+        return os.path.join(self.data_dir, "reports", "%s.txt" % safe)
+
+    def _build_source_identity(self) -> str:
+        payload = {
+            "kind": "directory-source-v1",
+            "source": self.source_type,
+            "path": (
+                "%s|%s" % (self.webdav_url, normalize_rel_path(self.scan_path.lstrip("/")))
+                if self.source_type == "webdav"
+                else os.path.abspath(os.path.expanduser(self.scan_path))
+                if self.scan_path
+                else ""
+            ),
+            "include_folders": self.include_folders,
+            "exclude": sorted(set(keyword.lower() for keyword in self.exclude_keywords)),
+        }
+        if self.source_type == "webdav":
+            payload["username"] = self.webdav_username
+        raw = json.dumps(payload, sort_keys=True, ensure_ascii=False)
+        return "dir:%s:%s" % (self.source_type, hashlib.sha1(raw.encode("utf-8")).hexdigest())
+
+    def _ensure_runtime(self):
+        if self._runtime_source is not None:
+            return
+        if self.source_type == "webdav":
+            self._runtime_source = WebDAVFileSource(
+                base_url=self.webdav_url,
+                root_path=self.scan_path,
+                username=self.webdav_username,
+                password=self.webdav_password,
+                timeout=self.webdav_timeout,
+                max_workers=self.max_workers,
+                batch_size=self.batch_size,
+                exclude_keywords=self.exclude_keywords,
+                include_folders=self.include_folders,
+            )
+        else:
+            ignore_paths: List[str] = [self.index_path]
+            ignore_paths.extend([self.index_path + "-wal", self.index_path + "-shm"])
+            report_file = self._report_file_path()
+            if report_file:
+                report_abs = os.path.abspath(os.path.expanduser(report_file))
+                ignore_paths.append(report_abs)
+                if self.scan_path:
+                    abs_root = os.path.abspath(os.path.expanduser(self.scan_path))
+                    parent = os.path.dirname(report_abs)
+                    while parent != abs_root and parent.startswith(abs_root + os.sep):
+                        if os.path.exists(parent):
+                            break
+                        ignore_paths.append(parent)
+                        parent = os.path.dirname(parent)
+            ignore_prefixes: List[str] = []
+            if self.scan_path:
+                abs_root = os.path.abspath(os.path.expanduser(self.scan_path))
+                abs_data = os.path.abspath(self.data_dir)
+                if abs_data != abs_root and abs_data.startswith(abs_root + os.sep):
+                    ignore_prefixes.append(abs_data)
+                abs_index_dir = os.path.abspath(os.path.dirname(self.index_path))
+                if (
+                    abs_index_dir != abs_root
+                    and abs_index_dir.startswith(abs_root + os.sep)
+                    and not any(
+                        abs_index_dir == prefix or abs_index_dir.startswith(prefix + os.sep)
+                        for prefix in ignore_prefixes
+                    )
+                ):
+                    ignore_prefixes.append(abs_index_dir)
+            self._runtime_source = LocalFileSource(
+                root=self.scan_path,
+                exclude_keywords=self.exclude_keywords,
+                include_folders=self.include_folders,
+                ignore_paths=ignore_paths,
+                ignore_prefixes=ignore_prefixes,
+                max_workers=self.max_workers,
+                batch_size=self.batch_size,
+                watch=self.watch_enabled,
+            )
+        self._source_identity = self._build_source_identity()
+        if not self._index.source_matches(self._source_identity):
+            self._index.reset_for_new_source(self._source_identity)
+
+    def _validate_target(self) -> Tuple[bool, Optional[str]]:
+        if self.source_type == "webdav":
+            if not self.webdav_url:
+                return False, "未配置WebDAV地址"
+            return True, None
+        if self.source_type != "path":
+            return False, "不支持的目录源"
+        if not self.scan_path:
+            return False, "路径不存在"
+        return True, None
+
+    # ------------------------------------------------------------------
+    # 扫描与状态
+    # ------------------------------------------------------------------
+    def _entry_to_file_info(self, entry: SourceEntry) -> FileInfo:
+        name = entry.path.rsplit("/", 1)[-1] if entry.path else ""
+        return FileInfo(
+            path=entry.path,
+            name=name,
+            size=int(entry.size),
+            mtime=float(entry.mtime),
+            is_dir=bool(entry.is_dir),
+        )
+
+    def _snapshot_from_index(self) -> DirectorySnapshot:
+        snapshot = DirectorySnapshot(scan_time=datetime.now())
+        for path, entry in self._index.all_entries().items():
+            snapshot.files[path] = self._entry_to_file_info(entry)
+        return snapshot
+
+    def _clear_pending_state(self):
+        self._pending.clear()
+        self._pending_changes = None
+        self._pending_timestamp = None
+
+    def _pending_recheck_dirs(self) -> Set[str]:
+        """返回待确认项所在的父目录，用于事件加速时逐项复核。"""
+        dirs: Set[str] = set()
+        for _change_type, path in self._pending.keys():
+            if not path or "/" not in path:
+                dirs.add("")
+            else:
+                dirs.add(path.rsplit("/", 1)[0])
+        return dirs
+
+    def _handle_scan_error(self, message: str, method: str) -> Tuple[bool, str, Optional[str]]:
+        self._source_error = message
+        self._had_error = True
+        if self._baseline_ready or self._initialized:
+            self._recovering = True
+        self._clear_pending_state()
+        self._status = "error"
+        logger.warning("目录监控扫描异常: %s", message)
+        return False, method, None
+
+    def _execute_scan(
+        self,
+        force_full: bool,
+        baseline: bool,
+        now: float,
+        audit_dirs: bool = False,
+    ) -> ScanResult:
+        self._ensure_runtime()
+        source = self._runtime_source
+
+        def _on_progress(count: int, batches: int):
+            self._scanned_count = int(count)
+
+        if self.source_type == "webdav":
+            result = source.scan(
+                self._index,
+                force_full=force_full,
+                on_progress=_on_progress,
+            )
+            if result.method == "webdav-propfind":
+                self._last_full_verify = now
+            return result
+
+        if not baseline and not force_full:
+            watch_active = bool(getattr(source, "watch_active", False))
+            if watch_active and not audit_dirs:
+                hint_dirs = set(source.consume_watch_dirs())
+                hint_dirs.update(self._pending_recheck_dirs())
+                return source.scan(
+                    self._index,
+                    force_full=False,
+                    hint_dirs=hint_dirs,
+                    detect_modified=self.detect_modified,
+                    on_progress=_on_progress,
+                )
+
+        if not baseline and not force_full and self.detect_modified:
+            force_full = True
+
+        result = source.scan(
+            self._index,
+            force_full=force_full,
+            target_dirs=None,
+            detect_modified=self.detect_modified,
+            audit_dirs=bool(audit_dirs and not force_full),
+            on_progress=_on_progress,
+        )
+        if not result.is_delta:
+            self._last_full_verify = now
+        return result
+
+    def _local_root_identity(self) -> Optional[str]:
+        if self.source_type != "path" or not self.scan_path:
+            return None
+        try:
+            st = os.stat(os.path.abspath(os.path.expanduser(self.scan_path)))
+        except OSError:
+            return None
+        return "%d:%d" % (int(st.st_dev), int(st.st_ino))
+
+    def _is_empty_local_result(self, result: ScanResult) -> bool:
+        if result.entries or result.removed_paths:
+            return False
+        return not any(result.dirs.keys())
+
+    def _run_baseline(self, now: float) -> Tuple[bool, str, Optional[str]]:
+        recovering = bool(
+            self._recovering or (self._had_error and self._baseline_ready)
+        )
+        self._status = "recovering" if recovering else "initializing"
+        force_full = recovering
+        try:
+            result = self._execute_scan(force_full=force_full, baseline=True, now=now)
+        except SourceNotFound as exc:
+            return self._handle_scan_error(str(exc) or "路径不存在", "路径不存在")
+        except SourceError as exc:
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+        except Exception as exc:
+            logger.exception("目录监控初始化失败")
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+
+        if not result.complete:
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(result.error or "扫描不完整", method)
+
+        root_identity = self._local_root_identity()
+        self._clear_pending_state()
+        if result.is_delta:
+            self._apply_silent_result(result)
+        else:
+            extra_meta = (
+                {"local_root_identity": root_identity} if root_identity else None
+            )
+            self._index.replace_all(
+                result.entries, result.dirs, extra_meta=extra_meta
+            )
+            self._update_sync_token(result, pending_exists=False)
+        self._snapshot_cache = None
+
+        self._scanned_count = self._index.entry_count()
+        self._initialized = True
+        self._baseline_ready = True
+        self._recovering = False
+        self._had_error = False
+        self._source_error = None
+        self._last_full_verify = now
+        self._audit_interval = self.full_verify_interval
+        if root_identity:
+            self._root_identity = root_identity
+        self._status = "recovering" if recovering else "running"
+
+        source = self._runtime_source
+        if hasattr(source, "clear_watch_events"):
+            source.clear_watch_events()
+
+        return False, ("恢复中" if recovering else "初始化中"), None
+
+    def _apply_silent_result(self, result: ScanResult):
+        if result.entries:
+            self._index.upsert_entries(result.entries.values())
+        if result.removed_paths:
+            self._index.delete_entries_under(result.removed_paths)
+            self._index.delete_dirs_under(result.removed_paths)
+        if result.dirs:
+            self._index.upsert_dirs(result.dirs)
+        self._update_sync_token(result, pending_exists=False)
+
+    def _update_sync_token(self, result: ScanResult, pending_exists: bool):
+        if self.source_type != "webdav":
+            return
+        if result.token_invalid:
+            self._index.meta_delete("webdav_sync_token")
+            return
+        if result.sync_token:
+            if result.is_delta and pending_exists:
+                return
+            self._index.meta_set("webdav_sync_token", result.sync_token)
+
+    # ------------------------------------------------------------------
+    # 差异与确认
+    # ------------------------------------------------------------------
+    def _make_change(
+        self,
+        change_type: str,
+        entry: SourceEntry,
+    ) -> Tuple[FileChange, Tuple[Any, ...]]:
+        info = self._entry_to_file_info(entry)
+        action = self._suggest_action(info.name, change_type)
+        change = FileChange(change_type=change_type, file_info=info, suggested_action=action)
+        signature = (change_type, info.path, info.size, entry.mtime_key())
+        return change, signature
+
+    def _removed_change(
+        self, old: SourceEntry
+    ) -> Tuple[FileChange, Tuple[Any, ...]]:
+        info = self._entry_to_file_info(old)
+        action = self._suggest_action(info.name, "removed")
+        change = FileChange(change_type="removed", file_info=info, suggested_action=action)
+        signature = ("removed", info.path, info.size, old.mtime_key())
+        return change, signature
+
+    def _compute_full_changes(
+        self, current_entries: Dict[str, SourceEntry]
+    ) -> List[Tuple[FileChange, Tuple[Any, ...]]]:
+        old_entries = self._index.all_entries()
+        changes: List[Tuple[FileChange, Tuple[Any, ...]]] = []
+        for path, entry in current_entries.items():
+            old = old_entries.get(path)
+            if old is None:
+                changes.append(self._make_change("added", entry))
+                continue
+            if old.is_dir != entry.is_dir:
+                changes.append(self._removed_change(old))
+                changes.append(self._make_change("added", entry))
+                continue
+            if not old.same_state(entry):
+                changes.append(self._make_change("modified", entry))
+        for path, old in old_entries.items():
+            if path not in current_entries:
+                changes.append(self._removed_change(old))
+        return changes
+
+    def _compute_delta_changes(
+        self, result: ScanResult
+    ) -> List[Tuple[FileChange, Tuple[Any, ...]]]:
+        changes: List[Tuple[FileChange, Tuple[Any, ...]]] = []
+        changed_paths: Set[str] = set(result.entries.keys())
+        for path, entry in result.entries.items():
+            old = self._index.get_entry(path)
+            if old is None:
+                changes.append(self._make_change("added", entry))
+                continue
+            if old.is_dir != entry.is_dir:
+                changes.append(self._removed_change(old))
+                changes.append(self._make_change("added", entry))
+                continue
+            if not old.same_state(entry):
+                changes.append(self._make_change("modified", entry))
+
+        for path in result.dirs.keys():
+            if path in result.entries or path in result.removed_paths:
+                continue
+            old = self._index.get_entry(path)
+            if old is not None and not old.is_dir:
+                changes.append(self._removed_change(old))
+
+        seen_removed: Set[str] = set()
+        for prefix in result.removed_paths:
+            for old in self._index.find_entries_under(prefix):
+                if old.path in seen_removed or old.path in changed_paths:
+                    continue
+                seen_removed.add(old.path)
+                changes.append(self._removed_change(old))
+        return changes
+
+    def _change_is_reportable(self, change_type: str) -> bool:
+        if change_type == "added":
+            return self.detect_added
+        if change_type == "removed":
+            return self.detect_removed
+        if change_type == "modified":
+            return self.detect_modified
+        return False
+
+    def _apply_changes_to_index(
+        self,
+        changes: Iterable[FileChange],
+        result_entries: Dict[str, SourceEntry],
+    ):
+        upserts: Dict[str, SourceEntry] = {}
+        delete_paths: List[str] = []
+        delete_dir_prefixes: List[str] = []
+        for change in changes:
+            path = change.file_info.path
+            if change.change_type in ("added", "modified"):
+                entry = result_entries.get(path)
+                if entry is None:
+                    entry = self._index.get_entry(path)
+                if entry is not None:
+                    upserts[path] = entry
+            elif change.change_type == "removed":
+                delete_paths.append(path)
+                delete_dir_prefixes.append(path)
+        if upserts:
+            self._index.upsert_entries(upserts.values())
+        if delete_dir_prefixes:
+            self._index.delete_dirs_under(delete_dir_prefixes)
+        if delete_paths:
+            existing_after_delete = [
+                path for path in delete_paths if path not in upserts
+            ]
+            if existing_after_delete:
+                self._index.delete_entries(existing_after_delete)
+        return bool(upserts or delete_paths)
+
+    def _delete_removed_dirs(
+        self,
+        result: ScanResult,
+        pending_paths: Set[str],
+    ):
+        candidates: Set[str] = set(result.removed_paths)
+        for removed in getattr(result, "removed_dirs", []) or []:
+            candidates.add(removed)
+        for prefix in candidates:
+            if not prefix:
+                continue
+            if not _path_has_pending(prefix, pending_paths):
+                self._index.delete_dirs_under([prefix])
+
+    def _commit_dirs(
+        self,
+        result: ScanResult,
+        pending_paths: Set[str],
+    ):
+        if not result.dirs:
+            return
+        if result.is_delta:
+            to_upsert = {
+                path: record
+                for path, record in result.dirs.items()
+                if not _path_has_pending(path, pending_paths)
+            }
+            if to_upsert:
+                self._index.upsert_dirs(to_upsert)
+            return
+
+        old_dirs = self._index.all_dirs()
+        desired = {
+            path: record
+            for path, record in result.dirs.items()
+            if not _path_has_pending(path, pending_paths)
+        }
+        for path, record in old_dirs.items():
+            if path not in desired and _path_has_pending(path, pending_paths):
+                desired[path] = record
+        self._index.replace_dirs(desired)
+
+    def _process_scan_result(
+        self,
+        result: ScanResult,
+        now: float,
+    ) -> Tuple[bool, str, Optional[str]]:
+        if result.is_delta:
+            all_changes = self._compute_delta_changes(result)
+        else:
+            all_changes = self._compute_full_changes(result.entries)
+
+        reportable = [
+            pair for pair in all_changes if self._change_is_reportable(pair[0].change_type)
+        ]
+        silent_changes = [
+            change
+            for change, _signature in all_changes
+            if not self._change_is_reportable(change.change_type)
+        ]
+
+        index_changed = False
+        if silent_changes:
+            index_changed = (
+                self._apply_changes_to_index(silent_changes, result.entries) or index_changed
+            )
+
+        current_map: Dict[Tuple[str, str], Tuple[FileChange, Tuple[Any, ...]]] = {}
+        for change, signature in reportable:
+            current_map[(change.change_type, change.file_info.path)] = (change, signature)
+
+        confirmed: List[FileChange] = []
+        if self.recheck_delay <= 0:
+            confirmed = [change for change, _sig in reportable]
+            self._pending.clear()
+        else:
+            for key in list(self._pending.keys()):
+                if key not in current_map:
+                    del self._pending[key]
+            for key, (change, signature) in current_map.items():
+                item = self._pending.get(key)
+                if item is not None and item.signature == signature:
+                    item.last_seen = now
+                    if now - item.first_seen >= self.recheck_delay:
+                        confirmed.append(change)
+                        del self._pending[key]
+                else:
+                    self._pending[key] = _PendingItem(
+                        change=change,
+                        signature=signature,
+                        first_seen=now,
+                        last_seen=now,
+                    )
+
+        if confirmed:
+            index_changed = (
+                self._apply_changes_to_index(confirmed, result.entries) or index_changed
+            )
+
+        pending_paths = {key[1] for key in self._pending.keys()}
+        self._delete_removed_dirs(result, pending_paths)
+        self._commit_dirs(result, pending_paths)
+        self._update_sync_token(result, pending_exists=bool(self._pending))
+
+        self._pending_changes = (
+            [item.change for item in self._pending.values()] if self._pending else None
+        )
+        self._pending_timestamp = (
+            min(item.first_seen for item in self._pending.values())
+            if self._pending
+            else None
+        )
+
+        if index_changed:
+            self._snapshot_cache = None
+        self._scanned_count = self._index.entry_count()
+        self._status = "rechecking" if self._pending else "running"
+
+        if confirmed:
+            type_order = {"added": 0, "removed": 1, "modified": 2}
+            confirmed.sort(
+                key=lambda change: (
+                    type_order.get(change.change_type, 9),
+                    change.file_info.path,
+                )
+            )
+            report = self._generate_report(confirmed)
+            return True, "目录变化检测", report
+
+        if self._pending:
+            return False, "等待二次确认", None
+        return False, "未完成", None
+
+    # ------------------------------------------------------------------
+    # 对外接口
+    # ------------------------------------------------------------------
     def check(self) -> Tuple[bool, str, Optional[str]]:
         """
-        检查目录变化
-        
+        检查目录变化。
+
         Returns:
-            Tuple[bool, str, Optional[str]]:
-                - bool: 是否检测到变化（二次确认后）
-                - str: "目录变化检测"
-                - Optional[str]: 变化详情
+            (是否触发, 方式/状态描述, 报告或详情)
         """
         if not self._enabled:
             return False, "未启用", None
-        
-        if not self.scan_path or not os.path.exists(self.scan_path):
-            logger.warning(f"目录监控路径不存在: {self.scan_path}")
-            return False, "路径不存在", None
-        
-        # 初始化快照
-        if not self._initialized:
-            self._initialize_snapshot()
-            return False, "初始化中", None
-        
-        # 扫描当前状态
-        current_snapshot = self._scan_directory()
-        
-        # 检测变化
-        changes = self._detect_changes(self._last_snapshot, current_snapshot)
-        
-        if not changes:
-            # 无变化，重置待确认状态
-            self._pending_changes = None
-            self._pending_timestamp = None
-            return False, "未完成", None
-        
-        # 有变化，检查是否需要二次确认
-        if self.recheck_delay > 0:
-            if self._pending_changes is None:
-                # 首次检测到变化，记录并等待
-                self._pending_changes = changes
-                self._pending_timestamp = time.time()
-                logger.info(f"检测到 {len(changes)} 处变化，等待 {self.recheck_delay} 秒进行二次确认")
-                return False, "等待二次确认", None
-            else:
-                # 检查是否到达二次确认时间
-                if time.time() - self._pending_timestamp < self.recheck_delay:
-                    return False, "等待二次确认", None
-                
-                # 二次确认：检查变化是否一致
-                if self._changes_match(self._pending_changes, changes):
-                    # 变化一致，确认触发
-                    logger.info(f"二次确认通过，共 {len(changes)} 处变化")
-                    self._last_snapshot = current_snapshot
-                    self._pending_changes = None
-                    self._pending_timestamp = None
-                    
-                    # 生成报告
-                    report = self._generate_report(changes)
-                    return True, "目录变化检测", report
-                else:
-                    # 变化不一致，重新等待
-                    logger.info("二次确认变化不一致，继续监控")
-                    self._pending_changes = changes
-                    self._pending_timestamp = time.time()
-                    return False, "变化不稳定", None
-        else:
-            # 不需要二次确认，直接触发
-            self._last_snapshot = current_snapshot
-            report = self._generate_report(changes)
-            return True, "目录变化检测", report
-    
-    def _initialize_snapshot(self):
-        """初始化目录快照"""
-        logger.info(f"初始化目录监控: {self.scan_path}")
-        self._last_snapshot = self._scan_directory()
-        self._initialized = True
-        logger.info(f"初始快照包含 {len(self._last_snapshot.files)} 个文件/目录")
-    
-    def _scan_directory(self) -> DirectorySnapshot:
-        """
-        递归扫描目录
-        
-        Returns:
-            目录快照
-        """
-        snapshot = DirectorySnapshot(scan_time=datetime.now())
-        
+
+        valid, reason = self._validate_target()
+        if not valid:
+            self._status = "error"
+            self._source_error = reason
+            logger.warning("目录监控配置无效: %s", reason)
+            return False, reason or "路径不存在", None
+
         try:
-            for root, dirs, files in os.walk(self.scan_path):
-                # 检查是否排除
-                if self._should_exclude(root):
-                    dirs[:] = []  # 不再递归
-                    continue
-                
-                # 处理目录
-                if self.include_folders:
-                    for dir_name in dirs:
-                        if self._should_exclude(dir_name):
-                            continue
-                        dir_path = os.path.join(root, dir_name)
-                        rel_path = os.path.relpath(dir_path, self.scan_path)
-                        try:
-                            stat = os.stat(dir_path)
-                            snapshot.files[rel_path] = FileInfo(
-                                path=rel_path,
-                                name=dir_name,
-                                size=0,
-                                mtime=stat.st_mtime,
-                                is_dir=True
-                            )
-                        except OSError:
-                            pass
-                
-                # 处理文件
-                for file_name in files:
-                    if self._should_exclude(file_name):
-                        continue
-                    file_path = os.path.join(root, file_name)
-                    rel_path = os.path.relpath(file_path, self.scan_path)
-                    try:
-                        stat = os.stat(file_path)
-                        snapshot.files[rel_path] = FileInfo(
-                            path=rel_path,
-                            name=file_name,
-                            size=stat.st_size,
-                            mtime=stat.st_mtime,
-                            is_dir=False
-                        )
-                    except OSError:
-                        pass
-                        
-        except Exception as e:
-            logger.error(f"扫描目录失败: {e}")
-        
+            self._ensure_runtime()
+        except Exception as exc:
+            return self._handle_scan_error(str(exc), "扫描失败")
+
+        now = time.time()
+        if not self._initialized or not self._baseline_ready or self._recovering:
+            return self._run_baseline(now)
+
+        if self.source_type == "path":
+            current_identity = self._local_root_identity()
+            stored_identity = self._root_identity or self._index.meta_get(
+                "local_root_identity"
+            )
+            if (
+                current_identity
+                and stored_identity
+                and current_identity != stored_identity
+            ):
+                return self._handle_scan_error(
+                    "挂载目录标识变化，疑似挂载已断开", "扫描失败"
+                )
+
+        self._status = "rechecking" if self._pending else "running"
+        if self.detect_modified:
+            periodic_interval = self.full_verify_interval
+        else:
+            periodic_interval = self._audit_interval
+        periodic_due = bool(
+            periodic_interval > 0
+            and now - self._last_full_verify >= periodic_interval
+        )
+        if self.source_type == "webdav" or self.detect_modified:
+            force_full = periodic_due
+            audit_dirs = False
+        else:
+            force_full = False
+            audit_dirs = periodic_due
+        try:
+            result = self._execute_scan(
+                force_full=force_full,
+                baseline=False,
+                now=now,
+                audit_dirs=audit_dirs,
+            )
+        except SourceNotFound as exc:
+            return self._handle_scan_error(str(exc) or "路径不存在", "路径不存在")
+        except SourceError as exc:
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+        except Exception as exc:
+            logger.exception("目录监控扫描失败")
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+
+        if not result.complete:
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(result.error or "扫描不完整", method)
+
+        self._source_error = None
+        outcome = self._process_scan_result(result, now)
+        if result.method == "local-audit":
+            if result.entries or result.removed_paths or result.dirs:
+                self._audit_interval = self.full_verify_interval
+            elif self.full_verify_interval > 0:
+                cap = max(self.full_verify_interval, 3600.0)
+                self._audit_interval = min(
+                    max(self._audit_interval * 2, self.full_verify_interval), cap
+                )
+            self._last_full_verify = now
+        elif (
+            result.is_delta
+            and not self.detect_modified
+            and (result.entries or result.removed_paths or result.dirs)
+        ):
+            self._audit_interval = self.full_verify_interval
+        return outcome
+
+    # ------------------------------------------------------------------
+    # 兼容旧内部接口
+    # ------------------------------------------------------------------
+    def _scan_directory(self) -> DirectorySnapshot:
+        """直接执行一次完整扫描并返回快照（兼容旧调用）。"""
+        snapshot = DirectorySnapshot(scan_time=datetime.now())
+        try:
+            self._ensure_runtime()
+            result = self._runtime_source.scan(
+                self._index,
+                force_full=True,
+                on_progress=None,
+            )
+            if not result.complete:
+                return snapshot
+            for path, entry in result.entries.items():
+                snapshot.files[path] = self._entry_to_file_info(entry)
+        except Exception as exc:
+            logger.error("扫描目录失败: %s", exc)
         return snapshot
-    
+
     def _should_exclude(self, path: str) -> bool:
-        """检查路径是否应被排除"""
+        """检查路径是否应被排除。"""
+        lowered = str(path).lower()
         for keyword in self.exclude_keywords:
-            if keyword.lower() in path.lower():
+            if keyword.lower() in lowered:
                 return True
         return False
-    
-    def _detect_changes(self, 
-                        old_snapshot: DirectorySnapshot,
-                        new_snapshot: DirectorySnapshot) -> List[FileChange]:
-        """
-        检测两个快照之间的差异
-        
-        Args:
-            old_snapshot: 旧快照
-            new_snapshot: 新快照
-            
-        Returns:
-            变化列表
-        """
-        changes = []
+
+    def _detect_changes(
+        self,
+        old_snapshot: DirectorySnapshot,
+        new_snapshot: DirectorySnapshot,
+    ) -> List[FileChange]:
+        """检测两个快照之间的差异（兼容旧调用）。"""
+        changes: List[FileChange] = []
         old_files = old_snapshot.files
         new_files = new_snapshot.files
-        
-        # 检测新增文件
         if self.detect_added:
             for path, info in new_files.items():
                 if path not in old_files:
                     action = self._suggest_action(info.name, "added")
                     changes.append(FileChange("added", info, action))
-        
-        # 检测删除文件
         if self.detect_removed:
             for path, info in old_files.items():
                 if path not in new_files:
                     action = self._suggest_action(info.name, "removed")
                     changes.append(FileChange("removed", info, action))
-        
-        # 检测修改文件（大小或时间变化）
         if self.detect_modified:
             for path, new_info in new_files.items():
-                if path in old_files:
-                    old_info = old_files[path]
-                    if old_info.size != new_info.size or old_info.mtime != new_info.mtime:
-                        action = self._suggest_action(new_info.name, "modified")
-                        changes.append(FileChange("modified", new_info, action))
-        
+                old_info = old_files.get(path)
+                if old_info is None:
+                    continue
+                if old_info.is_dir != new_info.is_dir:
+                    action = self._suggest_action(new_info.name, "modified")
+                    changes.append(FileChange("modified", new_info, action))
+                elif old_info.size != new_info.size or old_info.mtime != new_info.mtime:
+                    action = self._suggest_action(new_info.name, "modified")
+                    changes.append(FileChange("modified", new_info, action))
         return changes
-    
-    def _changes_match(self, 
-                       changes1: List[FileChange],
-                       changes2: List[FileChange]) -> bool:
-        """
-        检查两组变化是否一致
-        
-        Args:
-            changes1: 第一组变化
-            changes2: 第二组变化
-            
-        Returns:
-            是否一致
-        """
+
+    def _changes_match(
+        self,
+        changes1: List[FileChange],
+        changes2: List[FileChange],
+    ) -> bool:
+        """检查两组变化是否稳定一致（类型、路径、大小与 mtime）。"""
         if len(changes1) != len(changes2):
             return False
-        
-        paths1 = {(c.change_type, c.file_info.path) for c in changes1}
-        paths2 = {(c.change_type, c.file_info.path) for c in changes2}
-        
-        return paths1 == paths2
-    
+
+        def _key(change: FileChange):
+            info = change.file_info
+            return (change.change_type, info.path, info.size, info.mtime, info.is_dir)
+
+        return {_key(change) for change in changes1} == {
+            _key(change) for change in changes2
+        }
+
     def _suggest_action(self, filename: str, change_type: str) -> str:
-        """
-        根据关键词匹配建议操作
-        
-        Args:
-            filename: 文件名
-            change_type: 变化类型
-            
-        Returns:
-            建议操作
-        """
         filename_lower = filename.lower()
-        
         for action, keywords in self.action_keywords.items():
             if isinstance(keywords, list):
                 for keyword in keywords:
-                    if keyword.lower() in filename_lower:
+                    if str(keyword).lower() in filename_lower:
                         return action
             elif isinstance(keywords, str):
                 if keywords.lower() in filename_lower:
                     return action
-        
         return ""
-    
-    def _generate_report(self, changes: List[FileChange]) -> str:
-        """
-        生成变化报告
-        
-        Args:
-            changes: 变化列表
-            
-        Returns:
-            报告内容
-        """
-        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-        
-        # 分类统计
-        added = [c for c in changes if c.change_type == "added"]
-        removed = [c for c in changes if c.change_type == "removed"]
-        modified = [c for c in changes if c.change_type == "modified"]
-        
-        # 收集所有建议
-        unique_actions = sorted(list(set(c.suggested_action for c in changes if c.suggested_action)))
 
-        # 保存结构化数据用于通知变量
-        self._last_report_data = {
-            "timestamp": timestamp,
-            "scan_path": self.scan_path,
-            "total_changes": len(changes),
-            "added_count": len(added),
-            "removed_count": len(removed),
-            "modified_count": len(modified),
-            "added_files": [self._format_file_info(c) for c in added],
-            "removed_files": [self._format_file_info(c) for c in removed],
-            "modified_files": [self._format_file_info(c) for c in modified],
-            "all_changes": [self._format_file_info(c) for c in changes],
-            "summary": f"新增 {len(added)}, 删除 {len(removed)}, 修改 {len(modified)}",
-            "actions": unique_actions,
-        }
-        
-        lines = [
-            f"=== 目录变化报告 ===",
-            f"时间: {timestamp}",
-            f"路径: {self.scan_path}",
-            f"变化统计: {self._last_report_data['summary']}",
-            ""
-        ]
-        
-        # 详细变化
-        change_type_names = {"added": "📥 新增", "removed": "🗑️ 删除", "modified": "✏️ 修改"}
-        
-        for change in changes:
-            type_name = change_type_names.get(change.change_type, change.change_type)
-            info = change.file_info
-            
-            line = f"{type_name} {info.path}"
-            if not info.is_dir:
-                line += f" ({info.size_str})"
-            line += f" - {info.mtime_str}"
-            
-            if change.suggested_action:
-                line += f" 💡{change.suggested_action}"
-            
-            lines.append(line)
-        
-        lines.append("")
-        
-        report = "\n".join(lines)
-        
-        # 保存报告到文件
-        self._save_report(report)
-        
-        return report
-    
     def _format_file_info(self, change: FileChange) -> Dict[str, Any]:
-        """格式化文件变化信息为字典"""
         info = change.file_info
         return {
             "type": change.change_type,
@@ -428,33 +1041,103 @@ class DirectoryMonitor(BaseMonitor):
             "is_dir": info.is_dir,
             "action": change.suggested_action,
         }
-    
+
+    def _generate_report(self, changes: List[FileChange]) -> str:
+        """生成变化报告并保存。"""
+        timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        added = [change for change in changes if change.change_type == "added"]
+        removed = [change for change in changes if change.change_type == "removed"]
+        modified = [change for change in changes if change.change_type == "modified"]
+        unique_actions = sorted(
+            set(change.suggested_action for change in changes if change.suggested_action)
+        )
+        self._last_report_data = {
+            "timestamp": timestamp,
+            "scan_path": self.scan_path,
+            "total_changes": len(changes),
+            "added_count": len(added),
+            "removed_count": len(removed),
+            "modified_count": len(modified),
+            "added_files": [self._format_file_info(change) for change in added],
+            "removed_files": [self._format_file_info(change) for change in removed],
+            "modified_files": [self._format_file_info(change) for change in modified],
+            "all_changes": [self._format_file_info(change) for change in changes],
+            "summary": "新增 %d, 删除 %d, 修改 %d"
+            % (len(added), len(removed), len(modified)),
+            "actions": unique_actions,
+        }
+
+        lines = [
+            "=== 目录变化报告 ===",
+            "时间: %s" % timestamp,
+            "路径: %s" % self.scan_path,
+            "变化统计: %s" % self._last_report_data["summary"],
+            "",
+        ]
+        type_names = {"added": "新增", "removed": "删除", "modified": "修改"}
+        for change in changes:
+            type_name = type_names.get(change.change_type, change.change_type)
+            info = change.file_info
+            line = "[%s] %s" % (type_name, info.path)
+            if not info.is_dir:
+                line += " (%s)" % info.size_str
+            line += " - %s" % info.mtime_str
+            if change.suggested_action:
+                line += " [建议] %s" % change.suggested_action
+            lines.append(line)
+        lines.append("")
+        report = "\n".join(lines)
+        self._save_report(report)
+        return report
+
     def get_report_data(self) -> Optional[Dict[str, Any]]:
-        """获取最后一次报告的结构化数据"""
+        """获取最后一次报告的结构化数据。"""
         return self._last_report_data
-    
+
     def _save_report(self, report: str):
-        """保存报告到文件"""
         try:
-            # 确定报告路径
-            if self.report_path:
-                report_file = self.report_path
-            else:
-                report_file = os.path.join(self.scan_path, "tasknya_monitor_report.txt")
-            
-            # 追加写入
-            with open(report_file, 'a', encoding='utf-8') as f:
-                f.write(report)
-                f.write("\n\n")
-            
-            logger.info(f"报告已保存到: {report_file}")
-            
-        except Exception as e:
-            logger.error(f"保存报告失败: {e}")
-    
+            report_file = os.path.abspath(
+                os.path.expanduser(self._report_file_path())
+            )
+            parent = os.path.dirname(report_file)
+            if parent:
+                os.makedirs(parent, exist_ok=True)
+            with open(report_file, "a", encoding="utf-8") as handle:
+                handle.write(report)
+                handle.write("\n\n")
+            logger.info("报告已保存到: %s", report_file)
+        except Exception as exc:
+            logger.error("保存报告失败: %s", exc)
+
     def reset(self):
-        """重置监控状态"""
+        """重置监控状态，下次检查将静默建立新基线。"""
         self._last_snapshot = None
         self._pending_changes = None
         self._pending_timestamp = None
+        self._pending.clear()
         self._initialized = False
+        self._baseline_ready = False
+        self._recovering = False
+        self._had_error = False
+        self._status = "initializing"
+        self._scanned_count = 0
+        self._last_full_verify = 0.0
+        self._audit_interval = self.full_verify_interval
+        if self._runtime_source is not None and hasattr(
+            self._runtime_source, "clear_watch_events"
+        ):
+            self._runtime_source.clear_watch_events()
+
+    def close(self):
+        """释放文件源与 SQLite 连接。"""
+        if self._runtime_source is not None and hasattr(self._runtime_source, "close"):
+            self._runtime_source.close()
+        self._runtime_source = None
+        if self._index is not None:
+            self._index.close()
+
+    def __del__(self):
+        try:
+            self.close()
+        except Exception:
+            pass

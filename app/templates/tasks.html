@@ -1,0 +1,136 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+    <meta name="color-scheme" content="light dark">
+    <meta name="theme-color" content="#f5f5f7">
+    <title>TaskNya · 任务控制台</title>
+    <script>
+        (function () {
+            try {
+                var saved = localStorage.getItem('tasknya-theme');
+                var prefersDark = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches;
+                var theme = (saved === 'dark' || saved === 'light') ? saved : (prefersDark ? 'dark' : 'light');
+                document.documentElement.setAttribute('data-theme', theme);
+            } catch (error) {
+                document.documentElement.setAttribute('data-theme', 'light');
+            }
+        })();
+    </script>
+    <link rel="stylesheet" href="{{ url_for('static', filename='css/tasks.css') }}?v={{ version|default('dev') }}">
+</head>
+
+<body>
+    <div class="app-shell">
+        <header class="topbar">
+            <div class="topbar-brand">
+                <span class="brand-mark" aria-hidden="true">
+                    <svg viewBox="0 0 24 24" width="21" height="21" fill="none" stroke="currentColor" stroke-width="1.8"
+                        stroke-linecap="round" stroke-linejoin="round">
+                        <path d="M5 7.6 7.4 4l3 2.2h3.2L16.6 4 19 7.6v8.1c0 2.4-2.8 4.3-7 4.3s-7-1.9-7-4.3V7.6Z"></path>
+                        <path d="M8.7 12.4h.01M15.3 12.4h.01" stroke-width="2.4"></path>
+                        <path d="M9.6 15.4c1.4.9 3.4.9 4.8 0"></path>
+                    </svg>
+                </span>
+                <span class="brand-text">
+                    <span class="brand-name">TaskNya</span>
+                    <span class="brand-sub">任务控制台</span>
+                </span>
+            </div>
+            <div class="topbar-center">
+                <div id="globalSummary" class="global-summary" hidden></div>
+            </div>
+            <div class="topbar-actions">
+                <button id="themeToggle" class="icon-btn" type="button" aria-label="切换深色模式" title="切换深色模式"></button>
+                <a class="btn btn-ghost btn-sm legacy-link" href="/legacy" title="打开旧版控制台">
+                    <span class="legacy-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+                            stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
+                            <rect x="3" y="4" width="18" height="14" rx="2"></rect>
+                            <path d="M8 21h8M12 18v3"></path>
+                        </svg>
+                    </span>
+                    <span class="legacy-label">旧版控制台</span>
+                </a>
+            </div>
+        </header>
+
+        <main class="workspace" data-mobile-view="list">
+            <aside class="sidebar" aria-label="任务列表">
+                <div class="sidebar-head">
+                    <div class="sidebar-heading">
+                        <h1 class="sidebar-title">任务</h1>
+                        <p id="taskCount" class="sidebar-subtitle">加载中</p>
+                    </div>
+                    <button id="newTaskBtn" class="btn btn-primary btn-sm" type="button">
+                        <span class="btn-icon" aria-hidden="true">
+                            <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                                stroke-width="2" stroke-linecap="round">
+                                <path d="M12 5v14M5 12h14"></path>
+                            </svg>
+                        </span>
+                        <span>新建任务</span>
+                    </button>
+                </div>
+                <div class="search-field">
+                    <span class="search-icon" aria-hidden="true">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                            stroke-width="1.9" stroke-linecap="round">
+                            <circle cx="11" cy="11" r="7"></circle>
+                            <path d="m20 20-3.5-3.5"></path>
+                        </svg>
+                    </span>
+                    <input id="taskSearch" type="search" placeholder="搜索任务" aria-label="搜索任务" autocomplete="off">
+                    <button id="clearSearch" class="search-clear" type="button" aria-label="清除搜索" hidden>
+                        <svg viewBox="0 0 24 24" width="13" height="13" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round">
+                            <path d="M6 6l12 12M18 6 6 18"></path>
+                        </svg>
+                    </button>
+                </div>
+                <div id="taskList" class="task-list" aria-label="任务"></div>
+                <div class="sidebar-foot">
+                    <span id="syncStatus" class="sync-status">
+                        <span class="sync-dot" aria-hidden="true"></span>
+                        <span id="syncText">正在同步</span>
+                    </span>
+                    <button id="refreshBtn" class="icon-btn icon-btn-sm" type="button" aria-label="立即刷新任务列表"
+                        title="立即刷新">
+                        <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor"
+                            stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">
+                            <path d="M20 11a8 8 0 0 0-14.9-3M4 4v4h4"></path>
+                            <path d="M4 13a8 8 0 0 0 14.9 3M20 20v-4h-4"></path>
+                        </svg>
+                    </button>
+                </div>
+            </aside>
+
+            <section id="detailPane" class="detail" aria-label="任务详情">
+                <div class="mobile-detail-nav">
+                    <button type="button" class="mobile-back-btn" id="mobileBackBtn" data-action="mobile-back">
+                        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor"
+                            stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                            <path d="m15 6-6 6 6 6"></path>
+                        </svg>
+                        <span>返回任务列表</span>
+                    </button>
+                </div>
+                <div id="detailScroll" class="detail-scroll">
+                    <div id="detailInner" class="detail-inner"></div>
+                </div>
+                <div id="detailFooter" class="detail-footer" hidden></div>
+            </section>
+        </main>
+    </div>
+
+    <div id="modalRoot"></div>
+    <div id="toastRoot" class="toast-stack" role="status" aria-live="polite" aria-atomic="false"></div>
+
+    <script src="{{ url_for('static', filename='js/tasks-utils.js') }}?v={{ version|default('dev') }}"></script>
+    <script src="{{ url_for('static', filename='js/tasks-form.js') }}?v={{ version|default('dev') }}"></script>
+    <script src="{{ url_for('static', filename='js/tasks.js') }}?v={{ version|default('dev') }}"></script>
+</body>
+
+</html>

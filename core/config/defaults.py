@@ -12,12 +12,16 @@ DEFAULT_CONFIG = {
         "check_interval": 60,
         "timeout": None,
         "logprint": 60,
+
+        # 通用任务控制
+        "condition_mode": "single",  # single / or / and
+        "continuous_mode": False,  # 触发后是否继续监控
         
         # 单文件感知
         "check_file_enabled": False,
         "check_file_path": "/tmp/test_file.txt",
         "check_file_detect_deletion": True,  # 是否检测文件删除
-        "check_file_recheck_delay": 0,  # 二次检查延迟（秒），0=禁用
+        "check_file_recheck_delay": 60,  # 二次检查延迟（秒），0=禁用
         
         # 日志检查
         "check_log_enabled": False,
@@ -34,11 +38,15 @@ DEFAULT_CONFIG = {
         
         # 多文件感知（目录监控）
         "check_directory_enabled": False,
+        "check_directory_source": "path",  # path / webdav
         "check_directory_path": "C:\\Users\\",
+        "webdav_url": "",
+        "webdav_username": "",
+        "webdav_password": "",
         "check_directory_include_folders": False,  # 是否检测文件夹变化
         "check_directory_exclude_keywords": ["年报", "测试用素材", "往期周报", "视频模板"],  # 排除路径关键词
         "check_directory_report_path": "",  # 报告路径，None=扫描目录下
-        "check_directory_recheck_delay": 20,  # 二次检查延迟（秒）
+        "check_directory_recheck_delay": 60,  # 二次检查延迟（秒），0=禁用
         "check_directory_action_keywords": {
             "准备压制视频了哦(๑•̀ㅂ•́)ﻭ✧": ["无字幕"],
             "压制视频已上传(◦˙▽˙◦)": ["x264"],
@@ -51,7 +59,7 @@ DEFAULT_CONFIG = {
         "check_directory_detect_added": True,    # 检测新增
         "check_directory_detect_removed": False,  # 检测删除
         "check_directory_detect_modified": False, # 检测修改（默认关闭，防噪）
-        "check_directory_continuous_mode": True,  # 持续监控模式：触发通知后继续运行
+        "check_directory_continuous_mode": False,  # 旧字段，与 continuous_mode 保持一致
         
         # HTTP 轮询检测
         "check_http_enabled": False,
@@ -111,6 +119,9 @@ DEFAULT_CONFIG = {
         "enabled": False,
         "url": "",
         "method": "POST",
+        "style": "custom",  # custom / text / markdown
+        "max_items": 10,
+        "report_url": "",
         "headers": {
             "Content-Type": "application/json"
         },

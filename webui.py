@@ -79,7 +79,7 @@ def get_config(args):
     debug = args.debug or os.environ.get('TASKNYA_DEBUG', '').lower() in ('1', 'true', 'yes')
     
     # 端口
-    port = args.port or int(os.environ.get('TASKNYA_PORT', '9870'))
+    port = args.port if args.port is not None else int(os.environ.get('TASKNYA_PORT', '9870'))
     
     # 主机
     host = args.host or os.environ.get('TASKNYA_HOST', '0.0.0.0')
@@ -136,7 +136,7 @@ def print_startup_info(config: dict):
     print("=" * 50)
     
     if config['debug']:
-        print("  ⚠️  调试模式已启用")
+        print("  调试模式已启用")
         print("     - 自动重载: 开启")
         print("     - 详细错误: 开启")
         print("     - 日志级别: DEBUG")

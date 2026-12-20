@@ -9,9 +9,9 @@ import os
 import logging
 from datetime import datetime
 
-from flask import Blueprint, jsonify, request
+from flask import Blueprint, jsonify, request, current_app
 
-from core.config import ConfigManager
+from core.config import ConfigManager, restore_masked_config
 from core.notifier import (
     WebhookNotifier,
     GenericWebhookNotifier,
@@ -35,6 +35,18 @@ MAIN_SCRIPT_PATH = os.path.join(PROJECT_ROOT, 'main.py')
 # 全局状态（由 app.py 的 MonitorState 管理）
 # 这里定义占位函数，实际由 app.py 初始化时注入
 _monitor_state = None
+
+
+def _get_config_manager() -> ConfigManager:
+    """优先使用当前 Flask 应用注入的配置管理器"""
+    try:
+        manager = current_app.extensions.get('config_manager') or getattr(current_app, 'config_manager', None)
+        if manager is not None:
+            return manager
+    except RuntimeError:
+        pass
+    env_dir = os.environ.get('TASKNYA_CONFIG_DIR') or CONFIG_DIR
+    return ConfigManager(config_dir=env_dir)
 
 
 def init_monitor_state(state):
@@ -69,12 +81,21 @@ def start_monitor():
         }), 400
     
     try:
-        if not os.path.exists(DEFAULT_CONFIG_PATH):
+        # 新任务服务正在运行时，避免同时启动旧版默认监控任务
+        conflict = _monitor_state.get_conflict_message() if hasattr(_monitor_state, 'get_conflict_message') else None
+        if conflict:
+            return jsonify({
+                'status': 'error',
+                'message': conflict
+            }), 409
+
+        config_manager = _get_config_manager()
+        if not os.path.exists(config_manager.default_config_path):
             return jsonify({
                 'status': 'error',
                 'message': '配置文件不存在'
             }), 400
-        
+
         _monitor_state.start()
         logger.info("监控程序已启动")
         
@@ -174,16 +195,37 @@ def test_notification(channel):
 
     body = request.get_json(silent=True) or {}
     form_config = body.get('config', {})
+    if not isinstance(form_config, dict):
+        form_config = {}
+
+    manager = _get_config_manager()
+    source_config = None
+    try:
+        from app.routes.config_routes import _resolve_source_config
+        source_config = _resolve_source_config(manager, body.get('source'))
+    except Exception:
+        source_config = None
+    saved_config = source_config or manager.load_config()
 
     channel_config = dict(form_config.get(channel, {}))
+    saved_channel = saved_config.get(channel, {})
     if not channel_config:
-        config_manager = ConfigManager(config_dir=CONFIG_DIR)
-        saved = config_manager.load_config()
-        channel_config = dict(saved.get(channel, {}))
+        channel_config = dict(saved_channel)
+    else:
+        # 保留脱敏占位符对应的真实值
+        channel_config = restore_masked_config(channel_config, saved_channel)
+
+    # webhook 的通用展示配置来自 webhook 段，提交脱敏值时恢复真实值
+    saved_webhook = saved_config.get('webhook', {})
+    form_webhook = form_config.get('webhook', {})
+    if not isinstance(form_webhook, dict):
+        form_webhook = {}
+    webhook_config = (
+        restore_masked_config(form_webhook, saved_webhook)
+        if form_webhook else saved_webhook
+    )
 
     channel_config['enabled'] = True
-
-    webhook_config = form_config.get('webhook', channel_config)
 
     now = datetime.now()
     msg_builder = MessageBuilder(webhook_config if channel != 'generic_webhook' else channel_config)
@@ -273,7 +315,7 @@ def trigger_notification():
 
     body = request.get_json(silent=True) or {}
 
-    config_manager = ConfigManager(config_dir=CONFIG_DIR)
+    config_manager = _get_config_manager()
     config = config_manager.load_config()
 
     auth_token = config.get('monitor', {}).get('check_api_auth_token', '')

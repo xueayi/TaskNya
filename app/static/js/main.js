@@ -1,3 +1,6 @@
+// 当前在界面上加载的配置来源（用于恢复脱敏字段）
+let loadedConfigSource = null;
+
 // 显示保存配置对话框
 function showSaveConfigModal() {
     const modal = new bootstrap.Modal(document.getElementById('saveConfigModal'));
@@ -43,7 +46,8 @@ async function saveConfigWithName() {
             },
             body: JSON.stringify({
                 name: configName,
-                config: config
+                config: config,
+                source: loadedConfigSource
             })
         });
 
@@ -186,7 +190,7 @@ async function loadTemplate(filename) {
             _loadSectionFields(config, 'webhook');
             _loadSectionFields(config, 'generic_webhook', (key, value) => {
                 const baseKey = _stripInstanceSuffix(key);
-                if (baseKey === 'headers' && value && typeof value === 'object') return JSON.stringify(value, null, 2);
+                if ((baseKey === 'headers' || baseKey === 'body') && value && typeof value === 'object') return JSON.stringify(value, null, 2);
                 return value;
             });
             _loadSectionFields(config, 'wecom');
@@ -228,7 +232,9 @@ async function loadTemplate(filename) {
 
             if (typeof populateFieldsFromJson === 'function' && config.generic_webhook && config.generic_webhook.body) {
                 try {
-                    const bodyObj = JSON.parse(config.generic_webhook.body);
+                    const bodyObj = typeof config.generic_webhook.body === 'string'
+                        ? JSON.parse(config.generic_webhook.body)
+                        : config.generic_webhook.body;
                     populateFieldsFromJson(bodyObj);
                 } catch (e) { /* keep existing */ }
                 if (typeof updateJsonPreview === 'function') updateJsonPreview();
@@ -236,6 +242,8 @@ async function loadTemplate(filename) {
 
             if (typeof updateFeishuPreview === 'function') updateFeishuPreview();
             if (typeof updateWecomPreview === 'function') updateWecomPreview();
+
+            loadedConfigSource = 'templates/' + filename;
 
             const modal = bootstrap.Modal.getInstance(document.getElementById('configListModal'));
             modal.hide();
@@ -331,7 +339,7 @@ async function loadConfig(filename) {
             _loadSectionFields(config, 'webhook');
             _loadSectionFields(config, 'generic_webhook', (key, value) => {
                 const baseKey = _stripInstanceSuffix(key);
-                if (baseKey === 'headers' && value && typeof value === 'object') return JSON.stringify(value, null, 2);
+                if ((baseKey === 'headers' || baseKey === 'body') && value && typeof value === 'object') return JSON.stringify(value, null, 2);
                 return value;
             });
             _loadSectionFields(config, 'wecom');
@@ -378,7 +386,9 @@ async function loadConfig(filename) {
             // 重新初始化 Body JSON 编辑器
             if (typeof populateFieldsFromJson === 'function' && config.generic_webhook && config.generic_webhook.body) {
                 try {
-                    const bodyObj = JSON.parse(config.generic_webhook.body);
+                    const bodyObj = typeof config.generic_webhook.body === 'string'
+                        ? JSON.parse(config.generic_webhook.body)
+                        : config.generic_webhook.body;
                     populateFieldsFromJson(bodyObj);
                 } catch (e) { /* keep existing */ }
                 if (typeof updateJsonPreview === 'function') updateJsonPreview();
@@ -386,6 +396,8 @@ async function loadConfig(filename) {
 
             if (typeof updateFeishuPreview === 'function') updateFeishuPreview();
             if (typeof updateWecomPreview === 'function') updateWecomPreview();
+
+            loadedConfigSource = filename;
 
             // 关闭模态框
             const modal = bootstrap.Modal.getInstance(document.getElementById('configListModal'));
@@ -405,7 +417,8 @@ let ws = null;
 
 // 初始化WebSocket连接
 function initWebSocket() {
-    ws = new WebSocket(`ws://${window.location.host}/ws`);
+    const wsProtocol = window.location.protocol === 'https:' ? 'wss://' : 'ws://';
+    ws = new WebSocket(`${wsProtocol}${window.location.host}/ws`);
 
     ws.onmessage = function (event) {
         const data = JSON.parse(event.data);
@@ -531,7 +544,7 @@ function applyCurrentConfig() {
     applyBtn.innerHTML = '<i class="bi bi-arrow-repeat"></i> 应用中...';
 
     // 获取所有配置输入
-    const config = collectFormData();
+    const config = getFormData();
 
     // 发送到后端
     fetch('/api/config/apply', {
@@ -539,7 +552,7 @@ function applyCurrentConfig() {
         headers: {
             'Content-Type': 'application/json'
         },
-        body: JSON.stringify({ config: config })
+        body: JSON.stringify({ config: config, source: loadedConfigSource })
     })
         .then(response => response.json())
         .then(data => {
@@ -579,13 +592,14 @@ function _stripInstanceSuffix(s) {
 function _loadSectionFields(config, section, transform) {
     if (!config[section]) return;
     Object.entries(config[section]).forEach(([key, value]) => {
-        const input = document.querySelector(`[name="${section}.${key}"]`);
-        if (!input) return;
-        if (input.type === 'checkbox') {
-            input.checked = !!value;
-        } else {
-            input.value = transform ? (transform(key, value) ?? '') : (value ?? '');
-        }
+        document.querySelectorAll(`[name="${section}.${key}"]`).forEach(input => {
+            if (input.type === 'checkbox') {
+                input.checked = !!value;
+            } else {
+                const transformed = transform ? transform(key, value) : value;
+                input.value = transformed === null || transformed === undefined ? '' : transformed;
+            }
+        });
     });
 }
 
@@ -650,7 +664,7 @@ function collectFormData() {
         if (section === 'monitor') {
             if (baseField === 'check_log_markers' || baseField === 'check_directory_exclude_keywords' || baseField === 'check_directory_action_keywords_text') {
                 return;
-            } else if (baseField.includes('enabled') || baseField.includes('detect_') || baseField === 'check_directory_include_folders' || baseField === 'check_directory_continuous_mode' || baseField === 'double_check') {
+            } else if (baseField.includes('enabled') || baseField.includes('detect_') || baseField === 'check_directory_include_folders' || baseField === 'check_directory_continuous_mode' || baseField === 'continuous_mode' || baseField === 'double_check') {
                 value = input.checked;
             } else if (baseField.includes('threshold')) {
                 value = parseFloat(value);
@@ -675,8 +689,13 @@ function collectFormData() {
                 value = input.checked;
             } else if (baseField === 'retry_count' || baseField === 'timeout') {
                 value = parseInt(value) || 0;
+            } else if (baseField === 'max_items') {
+                const num = parseInt(value);
+                value = isNaN(num) ? 10 : num;
             } else if (baseField === 'headers') {
                 try { value = JSON.parse(value || '{}'); } catch (e) { value = { "Content-Type": "application/json" }; }
+            } else if (baseField === 'body') {
+                try { value = JSON.parse(value); } catch (e) { /* 非 JSON 文本模板保持字符串 */ }
             } else if (baseField === 'builtin_template') {
                 value = value || null;
             }
@@ -738,7 +757,7 @@ async function testNotification(channel, btnEl) {
         const response = await fetch(`/api/test-notification/${channel}`, {
             method: 'POST',
             headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ config: config })
+            body: JSON.stringify({ config: config, source: loadedConfigSource })
         });
 
         const result = await response.json();

@@ -7,6 +7,8 @@ services:
     ports:
       - "9870:9870"
     volumes:
+      # 任务、草稿与历史数据持久化（SQLite）
+      - ./data:/app/data
       # 配置文件映射（此文件夹内必须有 default.yaml 文件）
       # - ./configs:/app/configs
       # 日志文件映射
@@ -24,11 +26,12 @@ services:
       - TASKNYA_HOST=0.0.0.0
       - TASKNYA_PORT=9870
       - TASKNYA_DEBUG=0
+      - TASKNYA_DATA_DIR=/app/data
       # 调试模式（取消注释以启用）
       # - TASKNYA_DEBUG=1
     restart: unless-stopped
     healthcheck:
-      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:9870/')"]
+      test: ["CMD", "python", "-c", "import requests; requests.get('http://localhost:9870/', timeout=5).raise_for_status()"]
       interval: 30s
       timeout: 10s
       retries: 3
