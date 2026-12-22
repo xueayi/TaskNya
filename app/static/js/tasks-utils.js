@@ -460,11 +460,110 @@
         });
     }
 
-    function escapeForInline(text) {
+    function escapeEmphasis(text) {
         return text
             .replace(/\*\*([^*]+)\*\*/g, '<strong>$1</strong>')
-            .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>')
-            .replace(/\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g, '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>');
+            .replace(/(^|[^*])\*([^*\n]+)\*/g, '$1<em>$2</em>');
+    }
+
+    function isSafeHttpUrl(url) {
+        if (!/^https?:\/\/[^\s<>"'`]+$/i.test(url)) return false;
+        return !/[\u0000-\u001f\u007f]/.test(url);
+    }
+
+    function parseMarkdownLinkAt(text, start) {
+        var closeBracket = start + 1;
+        var bracketDepth = 1;
+        while (closeBracket < text.length) {
+            var ch = text.charAt(closeBracket);
+            if (ch === '\\' && closeBracket + 1 < text.length) {
+                closeBracket += 2;
+                continue;
+            }
+            if (ch === '[') {
+                bracketDepth += 1;
+            } else if (ch === ']') {
+                bracketDepth -= 1;
+                if (bracketDepth === 0) break;
+            }
+            closeBracket += 1;
+        }
+        if (closeBracket >= text.length || text.charAt(closeBracket + 1) !== '(') return null;
+        var urlStart = closeBracket + 2;
+        if (!/^https?:\/\//i.test(text.slice(urlStart, urlStart + 8))) return null;
+        var depth = 1;
+        var index = urlStart;
+        while (index < text.length) {
+            var current = text.charAt(index);
+            if (current === '(') {
+                depth += 1;
+            } else if (current === ')') {
+                depth -= 1;
+                if (depth === 0) break;
+            } else if (/[\s<>"'`]/.test(current)) {
+                return null;
+            }
+            index += 1;
+        }
+        if (index >= text.length) return null;
+        var url = text.slice(urlStart, index);
+        if (!isSafeHttpUrl(url)) return null;
+        var label = text.slice(start + 1, closeBracket).replace(/\\([\[\]])/g, '$1');
+        return { end: index + 1, url: url, label: label };
+    }
+
+    function parseAutolinkAt(text, start) {
+        if (text.charAt(start) !== '<') return null;
+        if (!/^https?:\/\//i.test(text.slice(start + 1, start + 9))) return null;
+        var index = start + 1;
+        while (index < text.length) {
+            var ch = text.charAt(index);
+            if (ch === '>') {
+                var url = text.slice(start + 1, index);
+                if (!isSafeHttpUrl(url)) return null;
+                return { end: index + 1, url: url };
+            }
+            if (/[\s<>"'`]/.test(ch)) return null;
+            index += 1;
+        }
+        return null;
+    }
+
+    function linkifyInline(text, linkTokens) {
+        var output = '';
+        var index = 0;
+        while (index < text.length) {
+            var ch = text.charAt(index);
+            if (ch === '[') {
+                var markdownLink = parseMarkdownLinkAt(text, index);
+                if (markdownLink) {
+                    var labelHtml = markdownLink.label
+                        ? escapeEmphasis(escapeHtml(markdownLink.label))
+                        : escapeEmphasis(escapeHtml(markdownLink.url));
+                    output += '\u0000LINK' + linkTokens.length + '\u0000';
+                    linkTokens.push(
+                        '<a href="' + escapeAttr(markdownLink.url) + '" target="_blank" rel="noopener noreferrer">' +
+                        labelHtml + '</a>'
+                    );
+                    index = markdownLink.end;
+                    continue;
+                }
+            } else if (ch === '<') {
+                var autolink = parseAutolinkAt(text, index);
+                if (autolink) {
+                    output += '\u0000LINK' + linkTokens.length + '\u0000';
+                    linkTokens.push(
+                        '<a href="' + escapeAttr(autolink.url) + '" target="_blank" rel="noopener noreferrer">' +
+                        escapeEmphasis(escapeHtml(autolink.url)) + '</a>'
+                    );
+                    index = autolink.end;
+                    continue;
+                }
+            }
+            output += ch;
+            index += 1;
+        }
+        return output;
     }
 
     function renderMarkdown(source) {
@@ -479,13 +578,19 @@
 
         function inline(raw) {
             inlineCodes = [];
-            var escaped = escapeHtml(raw);
-            escaped = escaped.replace(/`([^`\n]+)`/g, function (match, code) {
+            var text = String(raw === null || raw === undefined ? '' : raw);
+            text = text.replace(/`([^`\n]+)`/g, function (match, code) {
                 var token = '\u0000CODE' + inlineCodes.length + '\u0000';
-                inlineCodes.push('<code>' + code + '</code>');
+                inlineCodes.push('<code>' + escapeHtml(code) + '</code>');
                 return token;
             });
-            escaped = escapeForInline(escaped);
+            var linkTokens = [];
+            text = linkifyInline(text, linkTokens);
+            var escaped = escapeHtml(text);
+            escaped = escapeEmphasis(escaped);
+            escaped = escaped.replace(/\u0000LINK(\d+)\u0000/g, function (match, index) {
+                return linkTokens[Number(index)] || '';
+            });
             escaped = escaped.replace(/\u0000CODE(\d+)\u0000/g, function (match, index) {
                 return inlineCodes[Number(index)] || '';
             });

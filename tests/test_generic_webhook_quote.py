@@ -354,12 +354,194 @@ class TestStaticContentLinks:
             }
         )
         content = notifier.render_content(_info(_report()))
-        link_block = self._expected_link_block()
+        link_block = "\n".join(
+            [
+                "[资源甲](https://example.com/a)",
+                "提取码：ab12",
+                "[资源乙](https://example.com/b?x=1&y=2)",
+                "<https://example.com/static-after-var>",
+            ]
+        )
         assert f"{link_block}\n\n> {QUOTE}" in content
         assert content.endswith(f"> {QUOTE}")
         assert content.count("https://example.com/a") == 1
         assert "🎬" not in content
         assert content.count("https://example.com/static-after-var") == 1
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_preserves_explicit_links_code_dedupe_and_order(self, mock_quote):
+        body_content = (
+            "[资源甲 🎬](https://example.com/a?x=1&y=2) 提取码：ab12\n"
+            "[资源乙](https://example.com/b)\n"
+            "[资源甲重复](https://example.com/a?x=1&y=2)\n"
+            "[点击](javascript:alert(1))\n"
+            "${anime_quote}"
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "[资源甲](https://example.com/a?x=1&y=2)" in content
+        assert "提取码：ab12" in content
+        assert "[资源乙](https://example.com/b)" in content
+        assert "[资源甲](\n" not in content
+        assert content.count("https://example.com/a?x=1&y=2") == 1
+        assert "🎬" not in content
+        assert "javascript:" not in content
+        assert content.index("[资源甲](https://example.com/a?x=1&y=2)") < content.index("提取码：ab12")
+        assert content.index("提取码：ab12") < content.index("[资源乙](https://example.com/b)")
+        assert content.index("[资源乙](https://example.com/b)") < content.index(QUOTE)
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_supports_autolinks_and_balanced_parentheses(self, mock_quote):
+        body_content = (
+            "<https://example.com/auto?x=1&y=2>\n"
+            "[维基](https://example.com/wiki/Foo_(bar))\n"
+            "资源丙 🎬\n"
+            "<https://example.com/c>\n"
+            "资源丁\n"
+            "https://example.com/wiki/Baz_(qux)?a=1&b=2\n"
+            "${anime_quote}"
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "<https://example.com/auto?x=1&y=2>" in content
+        assert "[维基](https://example.com/wiki/Foo_(bar))" in content
+        assert "[资源丙](https://example.com/c)" in content
+        assert "[资源丁](https://example.com/wiki/Baz_(qux)?a=1&b=2)" in content
+        assert "🎬" not in content
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_converts_legacy_label_and_bare_url_to_single_line_link(self, mock_quote):
+        body_content = (
+            "资源甲 🎬\nhttps://example.com/a\n提取码：ab12\n"
+            "资源乙\nhttps://example.com/b（提取码：cd34）\n${anime_quote}"
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "[资源甲](https://example.com/a)\n提取码：ab12" in content
+        assert "[资源乙](https://example.com/b)\n提取码：cd34" in content
+        assert "资源甲\nhttps://example.com/a" not in content
+        assert "🎬" not in content
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_does_not_extract_dynamic_urls(self, mock_quote):
+        body_content = (
+            "动态\nhttps://example.com/${project_name}\n"
+            "[动态](https://example.com/${report_id})\n"
+            "<https://example.com/${anime_quote}>\n"
+            "静态\nhttps://example.com/static\n"
+            "${anime_quote}"
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "${" not in content
+        assert "https://example.com/${" not in content
+        assert "[静态](https://example.com/static)" in content
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_skips_links_already_in_summary(self, mock_quote):
+        body_content = "资源\nhttps://example.com/report\n提取码：r1\n${anime_quote}"
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "report_url": "https://example.com/report",
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info(_report()))
+        assert content.count("https://example.com/report") == 1
+        assert "提取码：r1" not in content
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_markdown_style_never_creates_script_links(self, mock_quote):
+        body_content = (
+            "[点击](javascript:alert(1))\n"
+            "<javascript:alert(1)>\n"
+            "[坏](data:text/html,<script>alert(1)</script>)\n"
+            "[好](https://example.com/safe)\n"
+            "${anime_quote}"
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "markdown",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "[好](https://example.com/safe)" in content
+        assert "javascript:" not in content
+        assert "data:" not in content
+
+    @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
+    def test_text_style_explicit_markdown_link_stays_plain_text(self, mock_quote):
+        body_content = "[资源甲 🎬](https://example.com/a?x=1&y=2) 提取码：ab12\n${anime_quote}"
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "text",
+                "include_anime_quote": True,
+                "body": json.dumps({"content": body_content}, ensure_ascii=False),
+            }
+        )
+        content = notifier.render_content(_info())
+        assert "资源甲\nhttps://example.com/a?x=1&y=2\n提取码：ab12" in content
+        assert "[资源甲]" not in content
+        assert "🎬" not in content
+
+    def test_custom_style_does_not_rewrite_markdown_links(self):
+        body = json.dumps(
+            {"content": "[资源](https://example.com/a)\n<https://example.com/b>\n${project_name}"},
+            ensure_ascii=False,
+        )
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "custom",
+                "body": body,
+            }
+        )
+        assert notifier.render_content(_info()) == (
+            "[资源](https://example.com/a)\n<https://example.com/b>\n示例项目"
+        )
 
     @patch("core.notifier.generic_webhook_notifier.get_anime_quote", return_value=QUOTE)
     def test_text_style_keeps_links_without_quote_and_skips_existing_report_url(self, mock_quote):
@@ -461,6 +643,9 @@ class TestStaticContentLinks:
         root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
         tasks_form = open(os.path.join(root, "app", "static", "js", "tasks-form.js"), encoding="utf-8").read()
         assert "原 content 中的静态 http(s) 链接" in tasks_form
+        assert "[标签](https://" in tasks_form
+        assert "&lt;https://" in tasks_form
+        assert "文档: [查看说明](https://example.com/docs)" not in tasks_form
         assert "data-json-field=\"generic_webhook.body\"" in tasks_form
         assert "U.setPath(config, path, raw);" in tasks_form
         assert "panel.hidden = panel.dataset.stylePanel !== style;" in tasks_form

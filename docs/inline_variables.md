@@ -72,7 +72,26 @@ TaskNya 在**通用 Webhook** 的 Body（JSON）以及部分渠道的**自定义
 }
 ```
 
-发送前会被替换为真实字符串；若 `include_anime_quote` 开启（或旧配置的 `body` 含占位符），则 `footer` 会在原位置填入一言返回的语录；关闭时占位符替换为空字符串且不发起语录请求。自定义 `body` 没有占位符但包含 `content` 且显式开启该开关时，会在 `content` 末尾追加一句语录。内置 `text` 样式在末尾追加一句，`markdown` 样式在末尾追加 `> ` 引用；若原 Body 的 `content` 模板含有静态 `http(s)` 链接，则会忽略含 `${...}` 的行、去除 emoji 并按链接去重，保留标签与提取码后按原顺序放在摘要末尾、语录之前。预览使用本地示例语录，不发起网络请求。
+发送前会被替换为真实字符串；若 `include_anime_quote` 开启（或旧配置的 `body` 含占位符），则 `footer` 会在原位置填入一言返回的语录；关闭时占位符替换为空字符串且不发起语录请求。自定义 `body` 没有占位符但包含 `content` 且显式开启该开关时，会在 `content` 末尾追加一句语录。
+
+内置 `text` 样式在末尾追加一句，`markdown` 样式在末尾追加 `> ` 引用。渲染或预览 `text` / `markdown` 时，TaskNya 会从原 Body 的 `content` 模板中提取静态 `http(s)` 链接，支持以下写法：
+
+- 显式 Markdown 链接：`[标签](https://example.com/docs)`
+- 自动链接：`<https://example.com/docs>`
+- 旧式“上一行标签 + 下一行裸 URL”，标签中的 emoji 会被去除
+
+`text` 样式保持简洁文本语义：标签与地址分行展示，不输出 Markdown 原文；`markdown` 样式会保留显式 `[标签](URL)`，将旧式“标签 + 裸 URL”转换为单行 `[标签](URL)`，无标签链接使用 `<URL>` 自动链接，便于官方 Bot 点击。提取码等后缀会保留，链接仍按原顺序放在摘要末尾、语录之前；含 `${...}` 变量的动态 URL 不提取，重复链接只展示一次，摘要中已存在的链接不会重复出现。`custom` 样式不参与提取，仍按原模板替换变量。预览使用本地示例语录，不发起网络请求。
+
+例如在通用 Webhook 的 Body 中写入：
+
+```json
+{
+  "content": "文档: [查看说明](https://example.com/docs)\n指南: <https://example.com/guide>\n${anime_quote}",
+  "message_type": "text"
+}
+```
+
+选择 `generic_webhook.style: markdown` 时，静态链接会保留为可点击的 Markdown 链接；选择 `text` 时则以“标签 + 地址”的纯文本形式展示，不会出现 Markdown 原文。
 
 ### 2. 目录监控：附带报告摘要与变更列表
 

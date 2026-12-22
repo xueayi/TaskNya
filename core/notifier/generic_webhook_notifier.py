@@ -18,6 +18,7 @@ import requests
 from core.notifier.base import BaseNotifier
 from core.notifier.message_builder import (
     build_notification_context,
+    escape_markdown,
     format_file_list,
     parse_max_items,
     render_task_content,
@@ -31,7 +32,7 @@ from core.utils.anime_quote import (
 
 logger = logging.getLogger(__name__)
 
-_URL_PATTERN = re.compile(r"https?://[^\s<>\"'`，。；、）】》]+", re.IGNORECASE)
+_URL_STOP_CHARS = set(" \t\r\n<>\"'`，。；、（）【】》")
 _SEPARATOR_LINE_RE = re.compile(r"^[\s\-=_*~—–·.]+$")
 _SECTION_HEADER_RE = re.compile(r"^[\[【][^\]】]*[\]】]$")
 _EXTRACTION_CODE_MARKERS = ("提取码", "提取碼")
@@ -250,21 +251,133 @@ class GenericWebhookNotifier(BaseNotifier):
     @staticmethod
     def _normalize_static_url(raw: str) -> str:
         url = (raw or "").strip()
-        while url and url[-1] in ".,;:!?，。；：！？":
-            url = url[:-1]
-        for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
-            while url.endswith(closing) and url.count(closing) > url.count(opening):
+        while True:
+            previous = url
+            while url and url[-1] in ".,;:!?，。；：！？":
                 url = url[:-1]
+            for opening, closing in (("(", ")"), ("[", "]"), ("{", "}")):
+                while url.endswith(closing) and url.count(closing) > url.count(opening):
+                    url = url[:-1]
+            if url == previous:
+                break
         return url
 
     @classmethod
-    def _find_static_urls(cls, line: str) -> List[Any]:
-        matches = []
-        for match in _URL_PATTERN.finditer(line or ""):
-            url = cls._normalize_static_url(match.group(0))
-            if url and "${" not in url:
-                matches.append((match.start(), match.end(), url))
-        return matches
+    def _is_http_url_start(cls, line: str, index: int) -> bool:
+        lowered = (line or "")[index:index + 8].lower()
+        return lowered.startswith("http://") or lowered.startswith("https://")
+
+    @classmethod
+    def _parse_bare_url_at(cls, line: str, start: int) -> Optional[Any]:
+        if not cls._is_http_url_start(line, start):
+            return None
+        end = start
+        while end < len(line) and line[end] not in _URL_STOP_CHARS:
+            end += 1
+        url = cls._normalize_static_url(line[start:end])
+        if not url:
+            return None
+        return end, url
+
+    @classmethod
+    def _parse_markdown_link_at(cls, line: str, start: int) -> Optional[Any]:
+        if start >= len(line) or line[start] != "[":
+            return None
+        close_bracket = start + 1
+        bracket_depth = 1
+        while close_bracket < len(line):
+            char = line[close_bracket]
+            if char == "\\" and close_bracket + 1 < len(line):
+                close_bracket += 2
+                continue
+            if char == "[":
+                bracket_depth += 1
+            elif char == "]":
+                bracket_depth -= 1
+                if bracket_depth == 0:
+                    break
+            close_bracket += 1
+        if (
+            close_bracket >= len(line)
+            or close_bracket + 1 >= len(line)
+            or line[close_bracket + 1] != "("
+        ):
+            return None
+
+        label = line[start + 1:close_bracket].replace("\\[", "[").replace("\\]", "]")
+        url_start = close_bracket + 2
+        if not cls._is_http_url_start(line, url_start):
+            return None
+
+        depth = 1
+        index = url_start
+        while index < len(line):
+            char = line[index]
+            if char == "(":
+                depth += 1
+            elif char == ")":
+                depth -= 1
+                if depth == 0:
+                    break
+            elif char in _URL_STOP_CHARS:
+                return None
+            index += 1
+        if index >= len(line):
+            return None
+        url = cls._normalize_static_url(line[url_start:index])
+        if not url:
+            return None
+        return index + 1, url, label
+
+    @classmethod
+    def _parse_autolink_at(cls, line: str, start: int) -> Optional[Any]:
+        if start >= len(line) or line[start] != "<":
+            return None
+        if not cls._is_http_url_start(line, start + 1):
+            return None
+        index = start + 1
+        while index < len(line):
+            char = line[index]
+            if char == ">":
+                url = cls._normalize_static_url(line[start + 1:index])
+                if not url:
+                    return None
+                return index + 1, url
+            if char in _URL_STOP_CHARS:
+                return None
+            index += 1
+        return None
+
+    @classmethod
+    def _scan_static_links(cls, line: str) -> List[Any]:
+        """扫描一行中的显式 Markdown 链接、自动链接与裸 http(s) URL。"""
+        links = []
+        index = 0
+        while index < len(line):
+            char = line[index]
+            if char == "[":
+                parsed = cls._parse_markdown_link_at(line, index)
+                if parsed:
+                    end, url, label = parsed
+                    links.append((index, end, url, label, True))
+                    index = end
+                    continue
+            elif char == "<":
+                parsed = cls._parse_autolink_at(line, index)
+                if parsed:
+                    end, url = parsed
+                    links.append((index, end, url, "", False))
+                    index = end
+                    continue
+            if cls._is_http_url_start(line, index):
+                parsed = cls._parse_bare_url_at(line, index)
+                if parsed:
+                    end, url = parsed
+                    links.append((index, end, url, "", False))
+                    index = end
+                    continue
+            index += 1
+        return links
 
     @staticmethod
     def _contains_extraction_code(line: str) -> bool:
@@ -289,13 +402,15 @@ class GenericWebhookNotifier(BaseNotifier):
         lowered = line.lower()
         if "${" in line or "http://" in lowered or "https://" in lowered:
             return False
+        if "](" in line or "javascript:" in lowered or "vbscript:" in lowered:
+            return False
         if cls._contains_extraction_code(line):
             return False
         if _SEPARATOR_LINE_RE.match(line) or _SECTION_HEADER_RE.match(line):
             return False
         return bool(re.search(r"[A-Za-z0-9\u4e00-\u9fff]", line))
 
-    def _extract_static_link_block(self, existing_content: str = "") -> str:
+    def _extract_static_link_block(self, existing_content: str = "", style: Optional[str] = None) -> str:
         """提取原 content 模板中的静态 http(s) 链接块，保留标签与提取码。"""
         template = self._get_body_content_template()
         if not template or not re.search(r"https?://", template, re.IGNORECASE):
@@ -307,10 +422,11 @@ class GenericWebhookNotifier(BaseNotifier):
                 .replace("\\r", "\n")
             )
 
+        is_markdown = (style if style is not None else self.style).lower() == "markdown"
         cleaned_lines = [self._clean_static_text(line) for line in template.splitlines()]
         existing_urls = set()
         for line in (existing_content or "").splitlines():
-            for _, _, url in self._find_static_urls(line):
+            for _, _, url, _, _ in self._scan_static_links(line):
                 existing_urls.add(url)
 
         seen_urls = set()
@@ -319,31 +435,44 @@ class GenericWebhookNotifier(BaseNotifier):
         for index, line in enumerate(cleaned_lines):
             if index in used_indexes or not line or "${" in line:
                 continue
-            url_matches = self._find_static_urls(line)
-            if not url_matches:
+            links = self._scan_static_links(line)
+            if not links:
                 continue
-            for match_index, (start, end, url) in enumerate(url_matches):
+            for match_index, (start, end, url, explicit_label, is_explicit) in enumerate(links):
                 if url in seen_urls:
                     continue
                 seen_urls.add(url)
-                if url in existing_urls:
+                if url in existing_urls or "${" in url:
                     continue
 
                 label = ""
-                if match_index == 0:
+                if is_explicit:
+                    candidate = self._clean_static_text(explicit_label)
+                    if candidate and "${" not in candidate:
+                        label = candidate
+                elif match_index == 0:
                     prefix = self._clean_static_text(line[:start].strip(" \t|｜:：-—"))
                     if prefix and self._is_static_label_line(prefix):
                         label = prefix
-                if not label and match_index == 0:
-                    previous_index = index - 1
-                    if previous_index >= 0 and previous_index not in used_indexes:
-                        previous = cleaned_lines[previous_index]
-                        if self._is_static_label_line(previous):
-                            label = previous
-                            used_indexes.add(previous_index)
-                if label:
-                    output_lines.append(label)
-                output_lines.append(url)
+                    if not label:
+                        previous_index = index - 1
+                        if previous_index >= 0 and previous_index not in used_indexes:
+                            previous = cleaned_lines[previous_index]
+                            if self._is_static_label_line(previous):
+                                label = previous
+                                used_indexes.add(previous_index)
+
+                if is_markdown:
+                    if label:
+                        output_lines.append(f"[{escape_markdown(label)}]({url})")
+                    elif is_explicit:
+                        output_lines.append(f"[{escape_markdown(url)}]({url})")
+                    else:
+                        output_lines.append(f"<{url}>")
+                else:
+                    if label:
+                        output_lines.append(label)
+                    output_lines.append(url)
 
                 code = self._extract_code_suffix(line[end:])
                 if code:
@@ -363,7 +492,7 @@ class GenericWebhookNotifier(BaseNotifier):
 
     def _render_builtin_content(self, training_info: Dict[str, Any], quote: str) -> str:
         content = render_task_content(training_info, self.config, style=self.style)
-        link_block = self._extract_static_link_block(content)
+        link_block = self._extract_static_link_block(content, style=self.style)
         if link_block:
             content = f"{content}\n\n{link_block}" if content else link_block
         if not self.include_anime_quote:

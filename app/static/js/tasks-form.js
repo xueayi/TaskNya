@@ -1498,7 +1498,8 @@
                 actions: '<button type="button" class="btn btn-ghost btn-xs" data-action="format-json" data-target="' +
                     escapeAttr(bodyId) + '">' + icon('braces', 13) + ' 格式化</button>',
                 help: '支持 ${...} 变量；切换到简洁文本或 Markdown 时，此 JSON 原样保留，仅替换 content 字段。' +
-                    '原 content 中的静态 http(s) 链接会去除 emoji 后按原顺序保留在末尾、名言之前。' +
+                    '原 content 中的静态 http(s) 链接（支持 [标签](https://...)、&lt;https://...&gt; 与旧式“标签行 + 裸 URL”）' +
+                    '会去除 emoji 后按原顺序保留在末尾、名言之前。' +
                     '${anime_quote} 在原位置替换；无占位符且含 content 时，开启“显示名言”会追加在末尾。',
                 vars: renderVarChips(bodyId),
                 span: 2
@@ -1524,7 +1525,8 @@
             '<span class="callout-icon">' + icon('chat', 17) + '</span>' +
             '<div><strong>普通用户 · 简洁文本模式</strong>：TaskNya 自动生成适合 QQ 的纯文本摘要，仅替换请求 Body 中的 ' +
             '<code>content</code> 字段，其余 JSON 字段（如 <code>umo</code>、<code>message_type</code>）保持不变。' +
-            '原 content 中的静态 http(s) 链接（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、名言之前。' +
+            '原 content 中的静态 http(s) 链接（支持 <code>[标签](https://...)</code> 与 <code>&lt;https://...&gt;</code>，' +
+            '含中文标签与提取码，去 emoji）会按原顺序保留在末尾、名言之前；Markdown 链接在纯文本中显示为标签与地址，不输出原始语法。' +
             '摘要条目数量受上方“智能摘要上限”控制；开启“显示名言”时在末尾追加一句。</div>' +
             '</div>' +
             retainedHtml +
@@ -1536,8 +1538,11 @@
             '<div class="callout info">' +
             '<span class="callout-icon">' + icon('sparkles', 17) + '</span>' +
             '<div><strong>官方 Bot · Markdown 模式</strong>：TaskNya 自动生成结构化 Markdown 摘要，仅替换请求 Body 中的 ' +
-            '<code>content</code> 字段，自定义 JSON 的其余字段保持不变；原 content 中的静态 http(s) 链接' +
-            '（含中文标签与提取码，去 emoji）会按原顺序保留在末尾、引用语录之前；开启“显示名言”时在末尾追加 <code>&gt; 语录</code>。</div>' +
+            '<code>content</code> 字段，自定义 JSON 的其余字段保持不变。原 content 中的静态 http(s) 链接支持 ' +
+            '<code>[标签](https://...)</code> 与 <code>&lt;https://...&gt;</code> 自动链接（含中文标签与提取码，去 emoji）：' +
+            '旧式“上一行标签 + 下一行裸 URL”会转为单行 <code>[标签](URL)</code>，无标签链接使用 <code>&lt;URL&gt;</code>，' +
+            '按原顺序保留在末尾、引用语录之前；含 <code>${...}</code> 的动态 URL 不提取，重复链接只展示一次。' +
+            '开启“显示名言”时在末尾追加 <code>&gt; 语录</code>。</div>' +
             '</div>' +
             retainedHtml +
             '</div>'

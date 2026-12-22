@@ -62,7 +62,7 @@ TaskNya 中根据所选类型填写或选择对应模板；若使用自定义文
 
 ### 与 TaskNya 对接
 
-使用 **通用 Webhook**：URL、Method、Headers 与 Body 与 push_lite 文档保持一致；Body 中任意字符串字段均可嵌入 `${project_name}`、`${duration}` 等变量，见 [内联变量参考](inline_variables.md)。
+使用 **通用 Webhook**：URL、Method、Headers 与 Body 与 push_lite 文档保持一致；Body 中任意字符串字段均可嵌入 `${project_name}`、`${duration}` 等变量，见 [内联变量参考](inline_variables.md)。若接收端支持 [QQ 官方 Bot Markdown 消息](https://bot.q.qq.com/wiki/develop/api-v2/server-inter/message/type/markdown.html)，可将 `generic_webhook.style` 设为 `markdown`，并在 Body 的 `content` 模板中使用 `[标签](https://...)` 或 `<https://...>`；TaskNya 会把静态链接整理为可点击的 Markdown 链接并保留提取码等后缀。
 
 ---
 
@@ -96,7 +96,7 @@ TaskNya 通过 **SMTP** 发信。大部分邮箱需使用 **授权码 / 应用�
 2. **Body** 使用 JSON 字符串；所有字符串值内均可使用 `${变量名}`，见 [内联变量参考](inline_variables.md)。
 3. 按需设置超时与重试次数，避免对端短暂不可用导致漏报。
 4. **显示名言** 开关对应 `generic_webhook.include_anime_quote`，适用于 `custom`、`text`、`markdown` 三种样式；关闭后不会请求或展示语录。旧配置未指定该字段时按原 `body` 是否包含 `${anime_quote}` 推断。
-5. `text` / `markdown` 样式只替换请求 Body 的 `content`，原 JSON 及其中的链接会保留。渲染与预览时，原 `content` 中的静态 `http(s)` 链接行（中文标签、地址及附带提取码）会去 emoji 后按原顺序追加到摘要末尾、名言之前；含 `${...}` 变量的链接不会提取，重复链接只展示一次。`custom` 样式不参与提取，仍按原模板替换变量。
+5. `text` / `markdown` 样式只替换请求 Body 的 `content`，原 JSON 及其中的链接会保留。渲染与预览时，原 `content` 中的静态 `http(s)` 链接支持 `[标签](https://...)`、`<https://...>` 自动链接以及旧式“上一行标签 + 下一行裸 URL”：`text` 输出简洁文本（标签与地址分行），`markdown` 输出官方 Bot 可点击的单行 `[标签](URL)`（无标签时为 `<URL>`）。链接会去除 emoji、保留提取码等后缀，按原顺序追加到摘要末尾、名言之前；含 `${...}` 变量的动态 URL 不提取，重复链接只展示一次，摘要中已有的链接不会重复输出。`custom` 样式不参与提取，仍按原模板替换变量。
 
 ---
 
