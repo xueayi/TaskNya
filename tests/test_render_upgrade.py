@@ -73,8 +73,8 @@ class TestConciseRender:
         content = render_task_content(_sample_info(_sample_report()), config, style="text")
 
         assert "示例项目" in content
-        assert "2026-01-01 10:00:00" in content
-        assert "2026-01-01 10:05:00" not in content
+        assert "时间: 2026-01-01 10:05:00" in content
+        assert "2026-01-01 10:00:00" not in content
         assert "开始:" not in content
         assert "结束:" not in content
         assert "耗时:" not in content
@@ -245,6 +245,101 @@ class TestConciseRender:
         content = render_task_content(info, {}, style="text")
         assert "🎉" not in content
         assert EMOJI_RE.search(content) is None
+
+
+class TestDirectoryConfirmedTime:
+    def test_directory_time_prefers_confirmed_at_for_text_and_markdown(self):
+        report = _sample_report()
+        report["confirmed_at"] = "2026-12-27 22:26:40"
+        report["timestamp"] = "2026-12-27 21:56:21"
+        info = _sample_info(report)
+        info["start_time"] = "2026-12-27 21:56:21"
+        info["end_time"] = "2026-12-27 23:00:00"
+
+        text = render_task_content(info, {}, style="text")
+        assert "时间: 2026-12-27 22:26:40" in text
+        assert "21:56:21" not in text
+        assert "23:00:00" not in text
+
+        markdown = render_task_content(info, {}, style="markdown")
+        assert "**时间**: 2026-12-27 22:26:40" in markdown
+        assert "21:56:21" not in markdown
+        assert "23:00:00" not in markdown
+
+    def test_directory_old_report_falls_back_to_end_time_then_report_time(self):
+        report = _sample_report()
+        report.pop("confirmed_at", None)
+        report["timestamp"] = "2026-12-27 21:56:21"
+        info = _sample_info(report)
+        info["start_time"] = "2026-12-27 21:56:21"
+        info["end_time"] = "2026-12-27 22:26:40"
+
+        content = render_task_content(info, {}, style="text")
+        assert "时间: 2026-12-27 22:26:40" in content
+        assert "21:56:21" not in content
+
+        info["end_time"] = ""
+        report["timestamp"] = "2026-12-27 22:26:40"
+        content = render_task_content(info, {}, style="text")
+        assert "时间: 2026-12-27 22:26:40" in content
+        assert "21:56:21" not in content
+
+        report["timestamp"] = ""
+        content = render_task_content(info, {}, style="text")
+        assert "时间:" not in content
+        assert "21:56:21" not in content
+
+    @pytest.mark.parametrize("style, label", [("text", "时间: "), ("markdown", "**时间**: ")])
+    def test_directory_time_switches_gate_confirmed_time(self, style, label):
+        report = _sample_report()
+        report["confirmed_at"] = "2026-12-27 22:26:40"
+        report["timestamp"] = "2026-12-27 21:56:21"
+        info = _sample_info(report)
+        info["start_time"] = "2026-12-27 21:56:21"
+        info["end_time"] = "2026-12-27 23:00:00"
+
+        for include_start, include_end in ((True, False), (False, True), (True, True)):
+            config = {
+                "include_start_time": include_start,
+                "include_end_time": include_end,
+            }
+            content = render_task_content(info, config, style=style)
+            assert f"{label}2026-12-27 22:26:40" in content
+            assert "21:56:21" not in content
+
+        hidden = render_task_content(
+            info,
+            {"include_start_time": False, "include_end_time": False},
+            style=style,
+        )
+        assert f"{label.strip()} " not in hidden
+        assert "22:26:40" not in hidden
+        assert "21:56:21" not in hidden
+
+    def test_custom_placeholders_keep_original_time_semantics(self):
+        report = _sample_report()
+        report["confirmed_at"] = "2026-12-27 22:26:40"
+        report["timestamp"] = "2026-12-27 21:56:21"
+        info = _sample_info(report)
+        info["start_time"] = "2026-12-27 21:56:21"
+        info["end_time"] = "2026-12-27 23:00:00"
+        notifier = GenericWebhookNotifier(
+            {
+                "enabled": True,
+                "url": "http://example.invalid/hook",
+                "style": "custom",
+                "include_anime_quote": False,
+                "body": (
+                    '{"content": "${start_time}|${end_time}|'
+                    '${report_timestamp}|${project_name}"}'
+                ),
+            }
+        )
+        content = notifier.render_content(info)
+        assert content == (
+            "2026-12-27 21:56:21|2026-12-27 23:00:00|"
+            "2026-12-27 21:56:21|示例项目"
+        )
 
 
 class TestGenericWebhookStyles:

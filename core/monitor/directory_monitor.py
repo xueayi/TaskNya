@@ -881,7 +881,9 @@ class DirectoryMonitor(BaseMonitor):
         entries_map: Dict[str, SourceEntry],
         now: float,
         observed_paths: Optional[Set[str]] = None,
+        confirmed_at: Optional[float] = None,
     ) -> Tuple[List[FileChange], bool]:
+        confirmation_time = now if confirmed_at is None else float(confirmed_at)
         reportable = [
             pair for pair in all_changes if self._change_is_reportable(pair[0].change_type)
         ]
@@ -947,7 +949,12 @@ class DirectoryMonitor(BaseMonitor):
                     del self._pending[key]
                     if self.merge_enabled:
                         self._merge_buffer.add(
-                            key, item.change, item.signature, item.entry, now
+                            key,
+                            item.change,
+                            item.signature,
+                            item.entry,
+                            now,
+                            confirmed_at=confirmation_time,
                         )
                     else:
                         confirmed.append(item.change)
@@ -959,7 +966,14 @@ class DirectoryMonitor(BaseMonitor):
                 self._pending.pop(key, None)
             if self.recheck_delay <= 0:
                 if self.merge_enabled:
-                    self._merge_buffer.add(key, change, signature, entry, now)
+                    self._merge_buffer.add(
+                        key,
+                        change,
+                        signature,
+                        entry,
+                        now,
+                        confirmed_at=confirmation_time,
+                    )
                 else:
                     confirmed.append(change)
                     if entry is not None:
@@ -1010,7 +1024,8 @@ class DirectoryMonitor(BaseMonitor):
         self._apply_changes_to_index(changes, entries)
         self._snapshot_cache = None
         self._sort_changes(changes)
-        report = self._generate_report(changes)
+        confirmed_at = max(item.confirmation_time for item in items)
+        report = self._generate_report(changes, confirmed_at=confirmed_at)
         self._refresh_pending_metadata()
         self._refresh_status()
         return report
@@ -1019,7 +1034,9 @@ class DirectoryMonitor(BaseMonitor):
         self,
         result: ScanResult,
         now: float,
+        completed_at: Optional[float] = None,
     ) -> Tuple[bool, str, Optional[str]]:
+        resolution_time = now if completed_at is None else float(completed_at)
         if result.is_delta:
             all_changes = self._compute_delta_changes(result)
             observed_paths = self._delta_observed_paths(result)
@@ -1032,20 +1049,21 @@ class DirectoryMonitor(BaseMonitor):
             result.entries,
             now,
             observed_paths=observed_paths,
+            confirmed_at=resolution_time,
         )
         self._refresh_pending_metadata()
 
         report: Optional[str] = None
         if self.merge_enabled:
             revalidated, extra_changed = self._revalidate_merge_buffer(
-                observed_paths, now
+                observed_paths, now, completed_at=completed_at
             )
             index_changed = index_changed or extra_changed
             if revalidated:
                 report = self._maybe_flush_merge(now)
         elif confirmed:
             self._sort_changes(confirmed)
-            report = self._generate_report(confirmed)
+            report = self._generate_report(confirmed, confirmed_at=resolution_time)
 
         pending_paths = self._pending_paths()
         self._delete_removed_dirs(result, pending_paths)
@@ -1089,6 +1107,7 @@ class DirectoryMonitor(BaseMonitor):
         self,
         observed_paths: Optional[Set[str]],
         now: float,
+        completed_at: Optional[float] = None,
     ) -> Tuple[bool, bool]:
         """合并到期恰逢常规扫描时，先复核本轮未覆盖的待合并路径。"""
         if not self.merge_enabled or not self._merge_buffer:
@@ -1105,7 +1124,10 @@ class DirectoryMonitor(BaseMonitor):
         except Exception as exc:
             logger.warning("合并到期复核路径采样失败，暂缓发送: %s", exc)
             return False, False
-        _, index_changed = self._ingest_sampled_states(states, now)
+        revalidated_at = time.time() if completed_at is not None else None
+        _, index_changed = self._ingest_sampled_states(
+            states, now, completed_at=revalidated_at
+        )
         self._refresh_pending_metadata()
         return True, index_changed
 
@@ -1140,6 +1162,7 @@ class DirectoryMonitor(BaseMonitor):
         self,
         states: Dict[str, StatInfo],
         now: float,
+        completed_at: Optional[float] = None,
     ) -> Tuple[List[FileChange], bool]:
         entries: Dict[str, SourceEntry] = {}
         removed_paths: Set[str] = set()
@@ -1162,14 +1185,19 @@ class DirectoryMonitor(BaseMonitor):
             entries,
             now,
             observed_paths=set(states.keys()),
+            confirmed_at=completed_at,
         )
 
     def _process_sampled_states(
         self,
         states: Dict[str, StatInfo],
         now: float,
+        completed_at: Optional[float] = None,
     ) -> Tuple[bool, str, Optional[str]]:
-        confirmed, index_changed = self._ingest_sampled_states(states, now)
+        resolution_time = now if completed_at is None else float(completed_at)
+        confirmed, index_changed = self._ingest_sampled_states(
+            states, now, completed_at=resolution_time
+        )
         self._refresh_pending_metadata()
 
         report: Optional[str] = None
@@ -1177,7 +1205,7 @@ class DirectoryMonitor(BaseMonitor):
             report = self._maybe_flush_merge(now)
         elif confirmed:
             self._sort_changes(confirmed)
-            report = self._generate_report(confirmed)
+            report = self._generate_report(confirmed, confirmed_at=resolution_time)
 
         if index_changed or report is not None:
             self._snapshot_cache = None
@@ -1242,8 +1270,9 @@ class DirectoryMonitor(BaseMonitor):
             method = "连接失败" if self.source_type == "webdav" else "扫描失败"
             return self._handle_scan_error(str(exc), method)
 
+        completed_at = time.time()
         self._source_error = None
-        return self._process_sampled_states(states, now)
+        return self._process_sampled_states(states, now, completed_at=completed_at)
 
     # ------------------------------------------------------------------
     # 对外接口
@@ -1324,8 +1353,11 @@ class DirectoryMonitor(BaseMonitor):
             method = "连接失败" if self.source_type == "webdav" else "扫描失败"
             return self._handle_scan_error(result.error or "扫描不完整", method)
 
+        completed_at = time.time()
         self._source_error = None
-        outcome = self._process_scan_result(result, now)
+        outcome = self._process_scan_result(
+            result, now, completed_at=completed_at
+        )
         if result.method == "local-audit":
             if result.entries or result.removed_paths or result.dirs:
                 self._audit_interval = self.full_verify_interval
@@ -1446,9 +1478,26 @@ class DirectoryMonitor(BaseMonitor):
             "action": change.suggested_action,
         }
 
-    def _generate_report(self, changes: List[FileChange]) -> str:
+    def _format_confirmed_at(self, value: Any) -> str:
+        if isinstance(value, datetime):
+            return value.strftime("%Y-%m-%d %H:%M:%S")
+        if isinstance(value, (int, float)):
+            try:
+                return datetime.fromtimestamp(float(value)).strftime(
+                    "%Y-%m-%d %H:%M:%S"
+                )
+            except (OverflowError, OSError, ValueError):
+                return ""
+        return str(value).strip() if value else ""
+
+    def _generate_report(
+        self,
+        changes: List[FileChange],
+        confirmed_at: Any = None,
+    ) -> str:
         """生成变化报告并保存。"""
         timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+        confirmed_text = self._format_confirmed_at(confirmed_at) or timestamp
         added = [change for change in changes if change.change_type == "added"]
         removed = [change for change in changes if change.change_type == "removed"]
         modified = [change for change in changes if change.change_type == "modified"]
@@ -1457,6 +1506,7 @@ class DirectoryMonitor(BaseMonitor):
         )
         self._last_report_data = {
             "timestamp": timestamp,
+            "confirmed_at": confirmed_text,
             "scan_path": self.scan_path,
             "total_changes": len(changes),
             "added_count": len(added),

@@ -17,6 +17,11 @@ class MergeItem:
     signature: Tuple[Any, ...]
     entry: Any
     stable_at: float
+    confirmed_at: Optional[float] = None
+
+    @property
+    def confirmation_time(self) -> float:
+        return self.stable_at if self.confirmed_at is None else self.confirmed_at
 
 
 class DirectoryMergeBuffer:
@@ -76,6 +81,7 @@ class DirectoryMergeBuffer:
         signature: Tuple[Any, ...],
         entry: Any,
         now: float,
+        confirmed_at: Optional[float] = None,
     ) -> MergeItem:
         item = MergeItem(
             key=key,
@@ -83,6 +89,11 @@ class DirectoryMergeBuffer:
             signature=signature,
             entry=entry,
             stable_at=float(now),
+            confirmed_at=(
+                float(confirmed_at)
+                if confirmed_at is not None
+                else None
+            ),
         )
         self._items[key] = item
         self._next_version += 1

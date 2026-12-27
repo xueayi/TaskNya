@@ -731,15 +731,14 @@ def _directory_time_text(
     include_start_time: bool,
     include_end_time: bool,
 ) -> str:
-    """目录消息只保留一个时间：优先开始时间，其次结束时间与报告时间。"""
+    """目录消息只保留一个时间：本次稳定确认完成时间，旧报告兼容回退。"""
     if not (include_start_time or include_end_time):
         return ""
-    candidates = []
-    if include_start_time:
-        candidates.append(training_info.get("start_time"))
-    if include_end_time:
-        candidates.append(training_info.get("end_time"))
-    candidates.append(report.get("timestamp"))
+    candidates = [
+        report.get("confirmed_at"),
+        training_info.get("end_time"),
+        report.get("timestamp"),
+    ]
     for candidate in candidates:
         if sanitize_inline(candidate):
             return candidate

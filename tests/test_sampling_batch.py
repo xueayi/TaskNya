@@ -3,6 +3,7 @@
 
 import os
 import time
+from datetime import datetime
 from email.utils import formatdate
 from types import SimpleNamespace
 from urllib.parse import quote, unquote, urlparse
@@ -1782,3 +1783,162 @@ def test_task_runner_wakes_for_merge_deadline_without_other_events(
     assert monitor.full_calls == [1000.0]
     assert monitor.sample_calls == [1600.0]
     assert len(service.triggered) == 1
+
+
+def test_directory_confirmed_at_uses_last_sent_file_in_merge_batch(
+    tmp_path, data_dir, clock
+):
+    from core.notifier import GenericWebhookNotifier
+    from core.task_monitor import build_training_info
+
+    clock.now = datetime(2026, 12, 27, 22, 26, 25).timestamp()
+    target = tmp_path / "watch-confirmed"
+    target.mkdir()
+    monitor = make_dir_monitor(
+        target,
+        task_id="confirmed-merge-batch",
+        check_directory_recheck_delay=5,
+        check_directory_sample_interval=1,
+        check_directory_merge_enabled=True,
+        check_directory_merge_quiet=10,
+        check_directory_merge_max_wait=10,
+        check_directory_merge_min_interval=0,
+    )
+    try:
+        monitor.check()
+        clock.advance(1)  # 22:26:26
+        (target / "a.txt").write_text("a", encoding="utf-8")
+        assert monitor.check()[0] is False
+        clock.advance(5)  # 22:26:31 a 稳定
+        assert monitor.sample()[0] is False
+        assert monitor.next_due_time() == pytest.approx(clock.now + 10)
+
+        clock.advance(4)  # 22:26:35
+        (target / "b.txt").write_text("b", encoding="utf-8")
+        assert monitor.check()[0] is False
+        clock.advance(5)  # 22:26:40 b 稳定
+        assert monitor.sample()[0] is False
+
+        clock.advance(1)  # 22:26:41
+        (target / "c.txt").write_text("c", encoding="utf-8")
+        # 达到 a 启动的 max_wait，c 尚未稳定
+        triggered, method, report_text = monitor.check()
+        assert triggered is True
+        assert method == "目录变化检测"
+        data = monitor.get_report_data()
+        assert data["confirmed_at"] == "2026-12-27 22:26:40"
+        assert {item["path"] for item in data["all_changes"]} == {"a.txt", "b.txt"}
+        assert "c.txt" not in {item["path"] for item in data["all_changes"]}
+        assert monitor.pending_count == 1
+
+        outcome = ConditionEngine().process_cycle(
+            [(monitor, (True, "目录变化检测", report_text))],
+            [monitor],
+            {"monitor": {"condition_mode": "single"}},
+            clock.now,
+        )
+        assert outcome["report"]["confirmed_at"] == "2026-12-27 22:26:40"
+        webhook_config = {
+            "style": "text",
+            "include_anime_quote": False,
+        }
+        info = build_training_info(
+            {"monitor": {"project_name": "合并项目"}, "generic_webhook": webhook_config},
+            datetime(2026, 12, 27, 21, 56, 21),
+            datetime(2026, 12, 27, 23, 0, 0),
+            "目录变化检测",
+            report=outcome["report"],
+            include_gpu=False,
+        )
+        content = GenericWebhookNotifier(webhook_config).render_content(
+            info, fetch_anime_quote=False
+        )
+        assert "时间: 2026-12-27 22:26:40" in content
+        assert "21:56:21" not in content
+        assert "23:00:00" not in content
+
+        clock.advance(5)  # 22:26:46 c 稳定
+        assert monitor.sample()[0] is False
+        clock.advance(10)  # 22:26:56
+        assert monitor.sample()[0] is True
+        assert monitor.get_report_data()["confirmed_at"] == "2026-12-27 22:26:46"
+    finally:
+        monitor.close()
+
+
+def test_slow_scan_uses_actual_completion_time_without_changing_schedule(
+    tmp_path, data_dir, clock, monkeypatch
+):
+    clock.now = datetime(2026, 12, 27, 22, 26, 40).timestamp()
+    target = tmp_path / "watch-slow-merge"
+    target.mkdir()
+    monitor = make_dir_monitor(
+        target,
+        task_id="slow-scan-merge",
+        check_directory_recheck_delay=5,
+        check_directory_sample_interval=1,
+        check_directory_merge_enabled=True,
+        check_directory_merge_quiet=10,
+        check_directory_merge_max_wait=100,
+        check_directory_merge_min_interval=0,
+    )
+    try:
+        monitor.check()
+        clock.advance(1)  # 22:26:41
+        (target / "a.txt").write_text("a", encoding="utf-8")
+        assert monitor.check()[0] is False
+        clock.advance(5)  # 22:26:46，采样开始
+        pre_sample = clock.now
+
+        original_sample_states = monitor._sample_states
+
+        def slow_sample_states(paths):
+            states = original_sample_states(paths)
+            clock.advance(7)
+            return states
+
+        monkeypatch.setattr(monitor, "_sample_states", slow_sample_states)
+        assert monitor.sample()[0] is False
+        item = monitor._merge_buffer.get(("added", "a.txt"))
+        assert item is not None
+        assert item.stable_at == pytest.approx(pre_sample)
+        assert item.confirmed_at == pytest.approx(pre_sample + 7)
+        assert monitor.next_due_time() == pytest.approx(pre_sample + 10)
+
+        clock.advance(3)  # 回到按扫描前时间计算的 quiet 到期点
+        assert clock.now == pytest.approx(pre_sample + 10)
+        assert monitor.sample()[0] is True
+        assert monitor.get_report_data()["confirmed_at"] == "2026-12-27 22:26:53"
+    finally:
+        monitor.close()
+
+    clock.now = datetime(2026, 12, 27, 22, 26, 40).timestamp()
+    single_target = tmp_path / "watch-slow-single"
+    single_target.mkdir()
+    single = make_dir_monitor(
+        single_target,
+        task_id="slow-scan-single",
+        check_directory_recheck_delay=5,
+        check_directory_sample_interval=1,
+        check_directory_merge_enabled=False,
+    )
+    try:
+        single.check()
+        clock.advance(1)
+        (single_target / "x.txt").write_text("x", encoding="utf-8")
+        assert single.check()[0] is False
+        clock.advance(5)
+
+        original_single_sample = single._sample_states
+
+        def slow_single_sample(paths):
+            states = original_single_sample(paths)
+            clock.advance(7)
+            return states
+
+        monkeypatch.setattr(single, "_sample_states", slow_single_sample)
+        triggered, _, _ = single.sample()
+        assert triggered is True
+        assert single.get_report_data()["confirmed_at"] == "2026-12-27 22:26:53"
+    finally:
+        single.close()
