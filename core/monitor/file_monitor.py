@@ -20,6 +20,7 @@ from core.monitor.file_source import (
     WebDAVFileSource,
     stat_local_path,
 )
+from core.monitor.sampling import effective_sample_interval
 from core.monitor.source_index import SourceIndex, get_data_dir, make_index_path
 
 logger = logging.getLogger(__name__)
@@ -74,6 +75,9 @@ class FileMonitor(BaseMonitor):
         self.detect_deletion = bool(monitor_cfg.get("check_file_detect_deletion", False))
         self.recheck_delay = _parse_delay(
             monitor_cfg.get("check_file_recheck_delay", 0), 0.0
+        )
+        self.sample_interval = _parse_delay(
+            monitor_cfg.get("check_file_sample_interval", 30), 30.0
         )
 
         source_raw = str(monitor_cfg.get("check_file_source", "path") or "path").strip().lower()
@@ -132,6 +136,7 @@ class FileMonitor(BaseMonitor):
         self._pending_trigger: Optional[str] = None
         self._pending_signature: Optional[Tuple[Any, ...]] = None
         self._pending_timestamp: Optional[float] = None
+        self._next_sample_at: Optional[float] = None
         self._initialized = False
         self._baseline_ready = False
         self._recovering = False
@@ -159,6 +164,10 @@ class FileMonitor(BaseMonitor):
     @property
     def scanned_count(self) -> int:
         return self._scanned_count
+
+    @property
+    def effective_sample_interval(self) -> float:
+        return effective_sample_interval(self.recheck_delay, self.sample_interval)
 
     @property
     def last_error(self) -> Optional[str]:
@@ -195,6 +204,7 @@ class FileMonitor(BaseMonitor):
         self._pending_trigger = None
         self._pending_signature = None
         self._pending_timestamp = None
+        self._next_sample_at = None
 
     def _confirm_state(self, state: StatInfo, current_exists: bool):
         self._initial_exists = bool(current_exists)
@@ -204,11 +214,35 @@ class FileMonitor(BaseMonitor):
         self._persist_state(state)
 
     @staticmethod
-    def _state_signature(trigger_type: str, state: StatInfo) -> Tuple[Any, ...]:
-        if trigger_type == "created":
-            mtime_key = state.mtime_ns if state.mtime_ns is not None else state.mtime
-            return (trigger_type, state.is_dir, int(state.size), mtime_key)
-        return (trigger_type,)
+    def _state_signature(
+        trigger_type: str, state: StatInfo, path: str
+    ) -> Tuple[Any, ...]:
+        mtime_key = state.mtime_ns if state.mtime_ns is not None else state.mtime
+        etag_key = state.etag if state.etag else None
+        return (
+            trigger_type,
+            path,
+            bool(state.is_dir),
+            0 if state.is_dir else int(state.size or 0),
+            mtime_key,
+            etag_key,
+        )
+
+    def next_due_time(self) -> Optional[float]:
+        """返回待确认项下一次采样的时间戳（epoch 秒）。"""
+        if (
+            self._pending_trigger is None
+            or self._pending_timestamp is None
+            or self.recheck_delay <= 0
+        ):
+            return None
+        if self._next_sample_at is not None:
+            return self._next_sample_at
+        return self._pending_timestamp + self.effective_sample_interval
+
+    def sample(self) -> Tuple[bool, str, Optional[str]]:
+        """独立唤醒采样：单文件采样与常规检查共用同一次 stat。"""
+        return self.check()
 
     def check(self) -> Tuple[bool, str, Optional[str]]:
         """
@@ -283,7 +317,7 @@ class FileMonitor(BaseMonitor):
             self._status = "running"
             return False, "未完成", None
 
-        signature = self._state_signature(trigger_type, state)
+        signature = self._state_signature(trigger_type, state, self.file_path)
         if self.recheck_delay <= 0:
             self._confirm_state(state, current_exists)
             logger.info("触发: %s - %s", method, self.file_path)
@@ -293,16 +327,31 @@ class FileMonitor(BaseMonitor):
             self._pending_trigger == trigger_type
             and self._pending_signature == signature
         ):
-            if now - (self._pending_timestamp or now) >= self.recheck_delay:
+            pending_since = (
+                self._pending_timestamp
+                if self._pending_timestamp is not None
+                else now
+            )
+            if now - pending_since >= self.recheck_delay:
                 logger.info("二次确认通过: %s", method)
                 self._confirm_state(state, current_exists)
                 return True, method, self.file_path
+            confirm_deadline = pending_since + self.recheck_delay
+            if (
+                self._next_sample_at is None
+                or now >= self._next_sample_at - 1e-9
+            ):
+                self._next_sample_at = min(
+                    now + self.effective_sample_interval, confirm_deadline
+                )
             self._status = "rechecking"
             return False, "等待二次确认", None
 
+        effective = self.effective_sample_interval
         self._pending_trigger = trigger_type
         self._pending_signature = signature
         self._pending_timestamp = now
+        self._next_sample_at = min(now + effective, now + self.recheck_delay)
         self._status = "rechecking"
         logger.info(
             "检测到 %s，等待 %s 秒进行二次确认", trigger_type, self.recheck_delay
@@ -316,6 +365,7 @@ class FileMonitor(BaseMonitor):
         self._pending_trigger = None
         self._pending_signature = None
         self._pending_timestamp = None
+        self._next_sample_at = None
         self._initialized = False
         self._baseline_ready = False
         self._recovering = False

@@ -19,6 +19,7 @@ from core.notifier import (
     EmailNotifier,
     MessageBuilder,
 )
+from core.notifier.message_builder import parse_bool_flag, parse_fold_min
 
 logger = logging.getLogger(__name__)
 
@@ -32,6 +33,13 @@ def build_preview_training_info(config: Dict[str, Any]) -> Dict[str, Any]:
     monitor_config = monitor_config if isinstance(monitor_config, dict) else {}
     project_name = monitor_config.get("project_name") or "示例项目"
     scan_path = monitor_config.get("check_directory_path") or "/path/to/project"
+    group_by_folder = parse_bool_flag(
+        monitor_config.get("check_directory_group_by_folder"), False
+    )
+    fold_volumes = parse_bool_flag(
+        monitor_config.get("check_directory_fold_volumes"), False
+    )
+    fold_min = parse_fold_min(monitor_config.get("check_directory_fold_min"), 3)
 
     webhook_config = config.get("webhook")
     webhook_config = webhook_config if isinstance(webhook_config, dict) else {}
@@ -106,19 +114,43 @@ def build_preview_training_info(config: Dict[str, Any]) -> Dict[str, Any]:
         }
     ]
 
+    if fold_volumes:
+        volume_count = min(max(3, fold_min), 20)
+        for index in range(1, volume_count + 1):
+            volume_name = f"data.part{index:02d}.rar"
+            added_files.append(
+                {
+                    "type": "added",
+                    "path": f"output/volumes/{volume_name}",
+                    "name": volume_name,
+                    "size": 104857600,
+                    "size_str": "100.0 MB",
+                    "mtime": "2026-01-01 10:04:20",
+                    "is_dir": False,
+                    "action": "",
+                }
+            )
+
+    added_count = len(added_files)
+    modified_count = len(modified_files)
+    removed_count = len(removed_files)
+
     training_info["report"] = {
         "timestamp": "2026-01-01 10:05:00",
         "scan_path": scan_path,
-        "total_changes": 5,
-        "added_count": 3,
-        "removed_count": 1,
-        "modified_count": 1,
+        "total_changes": added_count + modified_count + removed_count,
+        "added_count": added_count,
+        "removed_count": removed_count,
+        "modified_count": modified_count,
         "added_files": added_files,
         "removed_files": removed_files,
         "modified_files": modified_files,
         "all_changes": added_files + modified_files + removed_files,
-        "summary": "新增 3, 修改 1, 删除 1",
+        "summary": f"新增 {added_count}, 修改 {modified_count}, 删除 {removed_count}",
         "actions": ["备份模型", "检查配置"],
+        "group_by_folder": group_by_folder,
+        "fold_volumes": fold_volumes,
+        "fold_min": fold_min,
     }
     return training_info
 

@@ -532,7 +532,7 @@
         if (status === 'error' && task.error) return '需要处理异常';
         if (status === 'running') return '正在按周期检测';
         if (status === 'initializing') return '正在建立初始状态';
-        if (status === 'rechecking') return '等待二次确认';
+        if (status === 'rechecking') return '文件稳定性检测中';
         if (status === 'recovering') return '正在恢复运行';
         if (status === 'stopping') return '正在安全停止';
         if (status === 'completed') return '已达到完成条件';
@@ -577,7 +577,7 @@
         var hasDraft = taskHasDraft(withPendingDraftName(task));
         var metaParts = ['<span>' + escapeHtml(meta.label) + '</span>'];
         if (task.pending_count !== null && task.pending_count !== undefined) {
-            metaParts.push('<span class="meta-sep">·</span><span>待复核 ' + escapeHtml(U.formatNumber(task.pending_count)) + '</span>');
+            metaParts.push('<span class="meta-sep">·</span><span>待稳定 ' + escapeHtml(U.formatNumber(task.pending_count)) + '</span>');
         }
         if (task.scanned_count !== null && task.scanned_count !== undefined) {
             metaParts.push('<span class="meta-sep">·</span><span>建档 ' + escapeHtml(U.formatNumber(task.scanned_count)) + '</span>');
@@ -695,7 +695,7 @@
         }
         if (pending > 0) {
             parts.push('<span class="summary-sep"></span><span class="summary-item tone-warning">' +
-                '待复核 <strong>' + escapeHtml(U.formatNumber(pending)) + '</strong></span>');
+                '待稳定 <strong>' + escapeHtml(U.formatNumber(pending)) + '</strong></span>');
         }
         if (errors > 0) {
             parts.push('<span class="summary-sep"></span><span class="summary-item tone-danger">' +
@@ -1093,10 +1093,10 @@
             '<span class="stat-sub">' + escapeHtml(sidebarStatusDetail(task)) + '</span>' +
             '</div>' +
             '<div class="stat-tile">' +
-            '<span class="stat-label">' + icon('eye', 13) + '待复核</span>' +
+            '<span class="stat-label">' + icon('eye', 13) + '待稳定</span>' +
             '<span class="stat-value' + (hasPending && pendingNumber > 0 ? ' is-warning' : '') + '">' +
             escapeHtml(hasPending ? U.formatNumber(pendingNumber) : '—') + '</span>' +
-            '<span class="stat-sub">' + (hasPending && pendingNumber > 0 ? '等待二次确认的变化' : '当前无待复核变化') + '</span>' +
+            '<span class="stat-sub">' + (hasPending && pendingNumber > 0 ? '等待文件稳定性检测' : '当前无待稳定变化') + '</span>' +
             '</div>' +
             '<div class="stat-tile">' +
             '<span class="stat-label">' + icon('folder', 13) + '建档条数</span>' +

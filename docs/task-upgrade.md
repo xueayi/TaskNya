@@ -6,7 +6,7 @@
 - 移除旧版控制台：`/legacy` 页面、旧版页面专用静态资源、`/api/config/*`、`/api/monitor/*`、`/ws` 等旧控制台独占接口及依赖均已删除，不再提供新旧界面兼容切换。
 - 旧版 `configs/default.yaml` 首次启动时自动迁移为 `default` 任务（额外卡片迁移为 `default_2` 等），迁移只在首次执行，不会重复迁入。
 - 任务配置、运行状态与历史记录保存到 `TASKNYA_DATA_DIR`（默认 `data/`，容器内为 `/app/data`）。
-- 新任务的文件与目录二次确认等待默认均为 60 秒；显式配置为 `0` 时保持立即触发。
+- 新任务的文件与目录稳定性检测窗口默认均为 60 秒；显式配置为 `0` 时保持立即触发。
 
 ## 新界面入门
 
@@ -17,11 +17,40 @@
 
 ## 目录监控与数据源
 
-- 本地目录使用 `check_directory_source: path`，在 `check_directory_path` 填写本地路径；`check_directory_recheck_delay` 为二次确认等待时间，新任务默认 60 秒，`0` 表示首次发现即触发。
-- 定时全量校验项 `check_directory_full_verify_interval` 默认 300 秒，支持纯数字秒或时长字符串，设为 `0` 可关闭定时校验。它用于定期核对目录索引，兜底文件事件丢失、增量信息异常或仅有修改时间变化等情况，与二次确认延迟职责不同。
-- 本地目录默认启用 `check_directory_watch: true`，会尝试使用可选依赖 `watchdog` 加速发现文件变化。未安装 `watchdog` 或系统不支持时会自动静默降级为常规扫描，不影响启动；文件事件仅作为扫描提示，仍需通过扫描、二次确认和定时全量校验确认真实变化。需要启用时执行 `pip install watchdog`。
+- 本地目录使用 `check_directory_source: path`，在 `check_directory_path` 填写本地路径；`check_directory_recheck_delay` 复用为文件稳定性检测的稳定时长，新任务默认 60 秒，`0` 表示首次发现即触发。
+- 定时全量校验项 `check_directory_full_verify_interval` 默认 300 秒，支持纯数字秒或时长字符串，设为 `0` 可关闭定时校验。它用于定期核对目录索引，兜底文件事件丢失、增量信息异常或仅有修改时间变化等情况，与文件稳定性检测职责不同。
+- 本地目录默认启用 `check_directory_watch: true`，会尝试使用可选依赖 `watchdog` 加速发现文件变化。未安装 `watchdog` 或系统不支持时会自动静默降级为常规扫描，不影响启动；文件事件仅作为扫描提示，仍需通过扫描、文件稳定性检测和定时全量校验确认真实变化。需要启用时执行 `pip install watchdog`。
 - WebDAV 直连在“多文件感知”中将目录来源设为“WebDAV 直连”（`check_directory_source: webdav`），填写 `webdav_url`、可选 `webdav_username` 与 `webdav_password`，并将 `check_directory_path` 填为相对 WebDAV 根目录的路径，例如 `/projects/output`。
 - WebDAV 直连只读，不会上传、修改或删除远程文件：读取使用 `PROPFIND`，服务器支持时优先使用 RFC 6578 `sync-collection`，不支持或 `sync-token` 失效时自动回退完整 `PROPFIND`。该模式不依赖本地挂载，也不启用本地 `watchdog`；已保存密码以 `***` 返回，编辑时留空表示保持原密码不变。
+
+## 文件稳定性检测与目录智能合并
+
+文件与目录监控统一使用“文件稳定性检测”：首次发现变化后先在稳定时长内持续观察，文件连续稳定不再变化才确认触发通知。相关字段均位于配置的 `monitor` 段，时长单位为秒，支持浮点数（例如 `0.5`、`1.5`），也兼容数字字符串与时长字符串；前端会在单文件感知卡片中显示稳定时长与采样间隔，在目录监控卡片中按需显示智能合并、分目录分组与分卷折叠控件。
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `check_interval` | 60 秒 | 任务巡检间隔；生产环境设为 120 秒，其他场景保持原值不变。 |
+| `check_directory_recheck_delay` | 60 秒 | 目录监控的稳定时长（复用原字段）；`0` 表示不等稳定窗口直接触发，生产环境设为 120 秒。 |
+| `check_directory_sample_interval` | 30 秒 | 目录稳定性检测的采样间隔；有效采样间隔不会超过稳定时长，稳定时长为 `0` 时不需要采样。 |
+| `check_file_recheck_delay` | 60 秒 | 单文件监控的稳定时长，语义与目录字段一致。 |
+| `check_file_sample_interval` | 30 秒 | 单文件稳定性检测的采样间隔，与目录字段同义。 |
+
+- 稳定时长与采样间隔均支持浮点秒；采样间隔需大于 `0`，稳定时长可为 `0`。
+- 智能合并在短时间内多次稳定性检测通过时合并为一条通知，整批真实文件明细以及新增、修改、删除计数都会完整保留，不会删减或虚构数据。相关字段如下：
+
+| 字段 | 默认值 | 说明 |
+| --- | --- | --- |
+| `check_directory_merge_enabled` | `false` | 是否启用智能合并；生产环境显式设为 `true`。 |
+| `check_directory_merge_quiet` | 150 秒 | 静默时长：最后一次变化后持续无新变化达到该时长才合并推送。 |
+| `check_directory_merge_max_wait` | 600 秒 | 最长等待：从首次待推送变化起最多等待的时长，到期立即合并推送。 |
+| `check_directory_merge_min_interval` | 600 秒 | 推送最小间隔：相邻两次合并推送至少间隔的时长。 |
+
+- 智能合并的秒字段同样支持浮点；校验关系为 `check_directory_merge_min_interval <= check_directory_merge_max_wait`、`check_directory_merge_quiet <= check_directory_merge_max_wait`、`check_directory_merge_max_wait > 0`。
+- 报告整理字段只影响展示方式，整批真实明细与计数保留：
+  - `check_directory_group_by_folder`（默认 `false`）：按文件所在目录分组展示明细；生产环境显式设为 `true`。
+  - `check_directory_fold_volumes`（默认 `false`）：按卷折叠文件明细；生产环境显式设为 `true`。
+  - `check_directory_fold_min`（默认 `3`）：分卷折叠最低数量，必须为不小于 `2` 的整数；仅当该卷文件数量达到阈值时折叠。
+- 报告 `report` 字典会携带 `group_by_folder`、`fold_volumes`、`fold_min` 三个键，值直接读取当前任务的 `monitor` 配置，通知渲染据此决定是否分组、折叠及折叠阈值；既有通知模板、链接、名言、样式与 Webhook 路由保持不变。
 
 ## 新任务消息样式
 
@@ -58,7 +87,7 @@ docker compose up -d --build
 
 ## 迁移与测试注意事项
 
-- 迁移保留旧版默认的 OR 条件与目录持续规则；旧配置启用检测但未写二次确认延迟时，单文件按 0 秒、目录按 20 秒补齐，新任务仍为 60 秒。额外 `__N` 卡片只启用自身声明的检测开关，不继承基础卡片未声明的检测项。
+- 迁移保留旧版默认的 OR 条件与目录持续规则；旧配置启用检测但未写稳定性检测窗口时，单文件按 0 秒、目录按 20 秒补齐，新任务仍为 60 秒；新增的采样间隔、智能合并与报告整理字段会在读取旧配置时补齐默认值，不覆盖已有配置。额外 `__N` 卡片只启用自身声明的检测开关，不继承基础卡片未声明的检测项。
 - 手动验证迁移应使用临时 `TASKNYA_DATA_DIR`、`TASKNYA_CONFIG_DIR` 和临时 YAML，不要通过清空正式数据库重复触发迁移；升级前仍需备份 `configs/`、`data/`、`logs/`。
 - 测试命令：`/tmp/tn-accept/env/bin/python -m pytest`。测试应在隔离环境执行，不连接生产服务、不使用真实密钥、不发送真实通知；WebDAV 与通知投递使用模拟，系统未安装 `watchdog` 时相关真实监听用例会跳过，降级逻辑仍由测试覆盖。
 

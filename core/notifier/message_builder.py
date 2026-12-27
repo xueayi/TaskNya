@@ -16,6 +16,7 @@ from core.utils.anime_quote import get_anime_quote
 
 
 _DEFAULT_MAX_ITEMS = 10
+_DEFAULT_FOLD_MIN = 3
 
 # 常见 emoji / 图形符号范围，通知正文统一禁止输出
 _EMOJI_PATTERN = re.compile(
@@ -31,6 +32,48 @@ _EMOJI_PATTERN = re.compile(
 
 _MARKDOWN_SPECIAL_RE = re.compile(r"([\\`*\[\]#|<>~])")
 _MARKDOWN_UNDERSCORE_RE = re.compile(r"(?<![A-Za-z0-9])_|_(?![A-Za-z0-9])")
+
+_ARCHIVE_EXTS = (
+    "tar.gz",
+    "tar.bz2",
+    "tar.xz",
+    "7z",
+    "zip",
+    "rar",
+    "tar",
+    "gz",
+    "bz2",
+    "xz",
+    "tgz",
+    "tbz2",
+    "txz",
+    "zst",
+    "iso",
+)
+_ARCHIVE_EXT_PATTERN = "|".join(re.escape(ext) for ext in _ARCHIVE_EXTS)
+
+_PART_VOLUME_RE = re.compile(
+    r"^(?P<prefix>.*)\.part(?P<num>\d+)\.(?P<ext>"
+    + _ARCHIVE_EXT_PATTERN
+    + r")$",
+    re.IGNORECASE,
+)
+_ARCHIVE_VOLUME_RE = re.compile(
+    r"^(?P<prefix>.*?)\.(?P<ext>"
+    + _ARCHIVE_EXT_PATTERN
+    + r")\.(?P<num>\d+)$",
+    re.IGNORECASE,
+)
+_SIZE_TEXT_RE = re.compile(
+    r"^\s*([0-9]+(?:\.[0-9]+)?)\s*(B|KB|MB|GB|TB)\s*$", re.IGNORECASE
+)
+_SIZE_UNIT_BYTES = {
+    "B": 1,
+    "KB": 1024,
+    "MB": 1024 ** 2,
+    "GB": 1024 ** 3,
+    "TB": 1024 ** 4,
+}
 
 
 def strip_emoji(value: Any) -> str:
@@ -77,6 +120,36 @@ def parse_max_items(value: Any, default: int = _DEFAULT_MAX_ITEMS) -> int:
     return min(num, 1000)
 
 
+def parse_bool_flag(value: Any, default: bool = False) -> bool:
+    """解析开关值，兼容布尔值、数字与常见字符串。"""
+    if value is None or (isinstance(value, str) and value.strip() == ""):
+        return default
+    if isinstance(value, bool):
+        return value
+    if isinstance(value, (int, float)):
+        return bool(value)
+    if isinstance(value, str):
+        lowered = value.strip().lower()
+        if lowered in ("true", "1", "yes", "y", "on"):
+            return True
+        if lowered in ("false", "0", "no", "n", "off"):
+            return False
+    return bool(value)
+
+
+def parse_fold_min(value: Any, default: int = _DEFAULT_FOLD_MIN) -> int:
+    """解析分卷折叠阈值，至少需要两个连续分卷。"""
+    if value is None or value == "":
+        return default
+    try:
+        num = int(value)
+    except (TypeError, ValueError):
+        return default
+    if num < 1:
+        return default
+    return max(num, 2)
+
+
 def format_size_bytes(size: Any) -> str:
     """将字节数格式化为可读大小。"""
     try:
@@ -113,42 +186,347 @@ def _tag_text(tag: Any) -> str:
     return f"[{tag}]"
 
 
+def _normalized_path(value: Any) -> str:
+    path = sanitize_inline(value).replace("\\", "/")
+    while path.startswith("./"):
+        path = path[2:]
+    return path
+
+
+def _parent_dir(path: Any) -> str:
+    normalized = _normalized_path(path)
+    if "/" not in normalized:
+        return ""
+    parent, _ = normalized.rsplit("/", 1)
+    return parent or ("/" if normalized.startswith("/") else "")
+
+
+def _parse_volume_info(info: Dict[str, Any]) -> Optional[Dict[str, Any]]:
+    """识别同一父目录、前缀和类型的分卷文件。"""
+    if info.get("is_dir"):
+        return None
+    path = _normalized_path(info.get("path") or info.get("name") or "")
+    if not path:
+        return None
+    if "/" in path:
+        parent, name = path.rsplit("/", 1)
+    else:
+        parent, name = "", path
+
+    match = _PART_VOLUME_RE.match(name)
+    style = "part"
+    if not match:
+        match = _ARCHIVE_VOLUME_RE.match(name)
+        style = "archive"
+    if not match:
+        return None
+
+    number_text = match.group("num")
+    return {
+        "parent": parent,
+        "name": name,
+        "prefix": match.group("prefix"),
+        "style": style,
+        "ext": match.group("ext").lower(),
+        "num": int(number_text),
+        "num_text": number_text,
+    }
+
+
+def _item_size_bytes(info: Dict[str, Any]) -> Optional[float]:
+    if info.get("is_dir"):
+        return None
+    raw_size = info.get("size")
+    if raw_size not in (None, ""):
+        try:
+            size = float(raw_size)
+            if size >= 0:
+                return size
+        except (TypeError, ValueError):
+            pass
+    match = _SIZE_TEXT_RE.match(str(info.get("size_str") or ""))
+    if match:
+        return float(match.group(1)) * _SIZE_UNIT_BYTES[match.group(2).upper()]
+    return None
+
+
+def _entry_real_count(entry: Dict[str, Any]) -> int:
+    if entry.get("_folded_volumes"):
+        try:
+            return max(int(entry.get("volume_count") or 0), 1)
+        except (TypeError, ValueError):
+            return 1
+    return 1
+
+
+def _entry_parent(entry: Dict[str, Any]) -> str:
+    if entry.get("_folded_volumes"):
+        return sanitize_inline(entry.get("volume_parent", ""))
+    return _parent_dir(entry.get("path") or entry.get("name") or "")
+
+
+def _build_folded_entry(
+    items: List[Dict[str, Any]],
+    metas: List[Dict[str, Any]],
+) -> Dict[str, Any]:
+    first_info = items[0]
+    last_info = items[-1]
+    first_meta = metas[0]
+    last_meta = metas[-1]
+
+    sizes = [_item_size_bytes(item) for item in items]
+    total_size = sum(sizes) if all(size is not None for size in sizes) else None
+    if isinstance(total_size, float) and total_size.is_integer():
+        total_size = int(total_size)
+    volume_paths = [
+        sanitize_inline(info.get("path") or info.get("name") or "") or meta["name"]
+        for info, meta in zip(items, metas)
+    ]
+
+    entry = {
+        "type": first_info.get("type"),
+        "path": volume_paths[0],
+        "name": first_meta["name"],
+        "size": total_size if total_size is not None else 0,
+        "size_str": format_size_bytes(total_size) if total_size is not None else "",
+        "mtime": last_info.get("mtime") or first_info.get("mtime") or "",
+        "is_dir": False,
+        "action": first_info.get("action") or "",
+        "_folded_volumes": True,
+        "volume_count": len(items),
+        "volume_start_number": first_meta["num_text"],
+        "volume_end_number": last_meta["num_text"],
+        "volume_start_name": first_meta["name"],
+        "volume_end_name": last_meta["name"],
+        "volume_start_path": volume_paths[0],
+        "volume_parent": first_meta["parent"],
+        "volume_paths": volume_paths,
+    }
+    if "tag" in first_info:
+        entry["tag"] = first_info.get("tag")
+    return entry
+
+
+def fold_volume_items(
+    files: List[Dict[str, Any]],
+    fold_min: int = _DEFAULT_FOLD_MIN,
+) -> List[Dict[str, Any]]:
+    """
+    折叠连续分卷序列，不修改原始明细。
+
+    仅在相同父目录、前缀、类型与标签下，且分卷号连续时折叠；
+    不完整或存在重复编号的序列保持原样，避免误折叠普通编号文件。
+    """
+    raw_files = files if isinstance(files, list) else []
+    min_count = parse_fold_min(fold_min)
+    copies = []
+    for raw_info in raw_files:
+        info = dict(raw_info) if isinstance(raw_info, dict) else {"path": str(raw_info)}
+        copies.append(info)
+
+    groups: Dict[tuple, List[Any]] = {}
+    group_order: List[tuple] = []
+    for index, info in enumerate(copies):
+        meta = _parse_volume_info(info)
+        if not meta:
+            continue
+        tag_key = sanitize_inline(info.get("tag") or "")
+        key = (
+            meta["parent"],
+            meta["prefix"],
+            meta["style"],
+            meta["ext"],
+            tag_key,
+        )
+        if key not in groups:
+            groups[key] = []
+            group_order.append(key)
+        groups[key].append((index, meta))
+
+    replacements: Dict[int, Dict[str, Any]] = {}
+    removed_indices = set()
+    for key in group_order:
+        members = groups[key]
+        numbers = [member[1]["num"] for member in members]
+        if len(numbers) != len(set(numbers)):
+            continue
+        members_sorted = sorted(members, key=lambda member: member[1]["num"])
+        runs: List[List[Any]] = []
+        current: List[Any] = []
+        for member in members_sorted:
+            if not current:
+                current = [member]
+            elif member[1]["num"] == current[-1][1]["num"] + 1:
+                current.append(member)
+            else:
+                runs.append(current)
+                current = [member]
+        if current:
+            runs.append(current)
+
+        for run in runs:
+            if len(run) < min_count:
+                continue
+            run_sorted = sorted(run, key=lambda member: member[1]["num"])
+            items = [copies[member[0]] for member in run_sorted]
+            metas = [member[1] for member in run_sorted]
+            first_pos = min(member[0] for member in run_sorted)
+            replacements[first_pos] = _build_folded_entry(items, metas)
+            for member in run_sorted:
+                removed_indices.add(member[0])
+
+    result: List[Dict[str, Any]] = []
+    for index, info in enumerate(copies):
+        if index in replacements:
+            result.append(replacements[index])
+        elif index not in removed_indices:
+            result.append(info)
+    return result
+
+
+def prepare_file_display(
+    files: List[Dict[str, Any]],
+    fold_volumes: bool = False,
+    fold_min: int = _DEFAULT_FOLD_MIN,
+) -> List[Dict[str, Any]]:
+    """按开关准备明细展示项，折叠时保留原始文件明细不变。"""
+    if fold_volumes:
+        return fold_volume_items(files, fold_min)
+    raw_files = files if isinstance(files, list) else []
+    return [
+        dict(raw_info) if isinstance(raw_info, dict) else {"path": str(raw_info)}
+        for raw_info in raw_files
+    ]
+
+
+def _format_plain_entry(
+    info: Dict[str, Any],
+    index: int,
+    include_tag: bool,
+    is_markdown: bool,
+) -> str:
+    path = info.get("path") or info.get("name") or ""
+    tag = _tag_text(info.get("tag")) if include_tag or info.get("tag") else ""
+    tag_part = f"{tag} " if tag else ""
+    path_text = sanitize_inline(path) or "(未命名)"
+    if is_markdown:
+        path_text = escape_markdown(path_text)
+    size_text = format_file_size(info)
+    size_part = ""
+    if size_text:
+        size_part = f" [{escape_markdown(size_text) if is_markdown else size_text}]"
+    return f"{index}. {tag_part}{path_text}{size_part}"
+
+
+def _format_folded_entry(
+    entry: Dict[str, Any],
+    index: int,
+    include_tag: bool,
+    is_markdown: bool,
+) -> str:
+    tag = _tag_text(entry.get("tag")) if include_tag or entry.get("tag") else ""
+    tag_part = f"{tag} " if tag else ""
+    start_text = sanitize_inline(entry.get("volume_start_path") or "") or "(未命名)"
+    end_text = sanitize_inline(entry.get("volume_end_name") or "") or start_text
+    if is_markdown:
+        start_text = escape_markdown(start_text)
+        end_text = escape_markdown(end_text)
+    title = f"{start_text} ~ {end_text}"
+    count = _entry_real_count(entry)
+    size_text = sanitize_inline(entry.get("size_str") or "")
+    if size_text:
+        total_text = (
+            escape_markdown(size_text) if is_markdown else size_text
+        )
+        detail = f"{count} 个分卷, 总大小 {total_text}"
+    else:
+        detail = f"{count} 个分卷, 总大小未知"
+    return f"{index}. {tag_part}{title} [{detail}]"
+
+
+def render_file_entries(
+    entries: List[Dict[str, Any]],
+    include_tag: bool = False,
+    style: str = "text",
+    group_by_folder: bool = False,
+) -> str:
+    """渲染已截断的展示项，可按父目录分组并保持原有顺序。"""
+    if not entries:
+        return ""
+    is_md = (style or "text").lower() == "markdown"
+
+    def _line(entry: Dict[str, Any], index: int) -> str:
+        if entry.get("_folded_volumes"):
+            return _format_folded_entry(entry, index, include_tag, is_md)
+        return _format_plain_entry(entry, index, include_tag, is_md)
+
+    if not group_by_folder:
+        return "\n".join(
+            _line(entry, index) for index, entry in enumerate(entries, start=1)
+        )
+
+    groups: List[tuple] = []
+    group_index: Dict[str, int] = {}
+    for entry in entries:
+        folder = _entry_parent(entry)
+        if folder not in group_index:
+            group_index[folder] = len(groups)
+            groups.append((folder, []))
+        groups[group_index[folder]][1].append(entry)
+
+    blocks: List[str] = []
+    index = 1
+    for folder, folder_entries in groups:
+        label = folder or "根目录"
+        heading = (
+            f"**{escape_markdown(label)}**"
+            if is_md
+            else f"{sanitize_inline(label)}:"
+        )
+        lines = [heading]
+        for entry in folder_entries:
+            lines.append(_line(entry, index))
+            index += 1
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
 def format_file_list(
     files: List[Dict[str, Any]],
     max_items: int = _DEFAULT_MAX_ITEMS,
     include_tag: bool = False,
     style: str = "text",
+    fold_volumes: bool = False,
+    fold_min: int = _DEFAULT_FOLD_MIN,
+    group_by_folder: bool = False,
 ) -> str:
     """
     格式化文件列表。
 
     兼容旧版 ``[大小]`` 样式，目录显示为 ``[目录]``；
-    超出上限时附带总条数与剩余条数提示。
+    支持分卷折叠与父目录分组；折叠后再按展示项截断，
+    剩余项数按真实文件计算。
     """
     if not files:
         return "无"
 
     limit = parse_max_items(max_items)
-    is_md = (style or "text").lower() == "markdown"
-    lines = []
-    for index, raw_info in enumerate(files[:limit]):
-        info = raw_info if isinstance(raw_info, dict) else {"path": str(raw_info)}
-        path = info.get("path") or info.get("name") or ""
-        tag = _tag_text(info.get("tag")) if include_tag or info.get("tag") else ""
-        tag_part = f"{tag} " if tag else ""
-        path_text = sanitize_inline(path) or "(未命名)"
-        if is_md:
-            path_text = escape_markdown(path_text)
-        size_text = format_file_size(info)
-        size_part = ""
-        if size_text:
-            size_part = f" [{escape_markdown(size_text) if is_md else size_text}]"
-        lines.append(f"{index + 1}. {tag_part}{path_text}{size_part}")
+    entries = prepare_file_display(files, fold_volumes, fold_min)
+    shown = entries[:limit]
+    total = sum(_entry_real_count(entry) for entry in entries)
+    hidden = sum(_entry_real_count(entry) for entry in entries[limit:])
 
-    total = len(files)
-    if total > limit:
-        remaining = total - limit
-        lines.append(f"... 等共 {total} 项（其余 {remaining} 项未显示）")
+    lines: List[str] = []
+    text = render_file_entries(
+        shown,
+        include_tag=include_tag,
+        style=style,
+        group_by_folder=group_by_folder,
+    )
+    if text:
+        lines.append(text)
+    if hidden > 0:
+        lines.append(f"... 等共 {total} 项（其余 {hidden} 项未显示）")
     return "\n".join(lines)
 
 
@@ -193,6 +571,9 @@ def build_report_context(
     """构建报告相关模板变量。"""
     report = report if isinstance(report, dict) else {}
     limit = parse_max_items(max_items)
+    fold_volumes = parse_bool_flag(report.get("fold_volumes"), False)
+    group_by_folder = parse_bool_flag(report.get("group_by_folder"), False)
+    fold_min = parse_fold_min(report.get("fold_min"), _DEFAULT_FOLD_MIN)
 
     added = report.get("added_files")
     added = added if isinstance(added, list) else []
@@ -236,10 +617,35 @@ def build_report_context(
         "report_removed_count": str(counts["removed"]),
         "report_modified_count": str(counts["modified"]),
         "report_actions": actions_text,
-        "report_added_list": format_file_list(added, limit),
-        "report_removed_list": format_file_list(removed, limit),
-        "report_modified_list": format_file_list(modified, limit),
-        "report_change_list": format_file_list(changes, limit, include_tag=True),
+        "report_added_list": format_file_list(
+            added,
+            limit,
+            fold_volumes=fold_volumes,
+            fold_min=fold_min,
+            group_by_folder=group_by_folder,
+        ),
+        "report_removed_list": format_file_list(
+            removed,
+            limit,
+            fold_volumes=fold_volumes,
+            fold_min=fold_min,
+            group_by_folder=group_by_folder,
+        ),
+        "report_modified_list": format_file_list(
+            modified,
+            limit,
+            fold_volumes=fold_volumes,
+            fold_min=fold_min,
+            group_by_folder=group_by_folder,
+        ),
+        "report_change_list": format_file_list(
+            changes,
+            limit,
+            include_tag=True,
+            fold_volumes=fold_volumes,
+            fold_min=fold_min,
+            group_by_folder=group_by_folder,
+        ),
         "report_url": sanitize_inline(report_url or report.get("report_url", "")),
     }
 
@@ -389,6 +795,9 @@ def _render_directory_content(
 
         hidden_total = 0
         if include_report_details:
+            fold_volumes = parse_bool_flag(report.get("fold_volumes"), False)
+            group_by_folder = parse_bool_flag(report.get("group_by_folder"), False)
+            fold_min = parse_fold_min(report.get("fold_min"), _DEFAULT_FOLD_MIN)
             groups = [
                 ("added_files", "新增"),
                 ("modified_files", "修改"),
@@ -400,8 +809,11 @@ def _render_directory_content(
                 if not files:
                     continue
 
-                shown = files[:max_items]
-                hidden_total += len(files) - len(shown)
+                entries = prepare_file_display(files, fold_volumes, fold_min)
+                shown = entries[:max_items]
+                hidden_total += sum(
+                    _entry_real_count(entry) for entry in entries[max_items:]
+                )
                 if not shown:
                     continue
 
@@ -411,12 +823,13 @@ def _render_directory_content(
                 else:
                     heading = f"{label} ({len(files)}):" if show_count else f"{label}:"
 
-                list_text = format_file_list(
+                list_text = render_file_entries(
                     shown,
-                    max_items=len(shown),
                     style="markdown" if is_markdown else "text",
+                    group_by_folder=group_by_folder,
                 )
-                sections.append(f"{heading}\n{list_text}")
+                separator = "\n\n" if group_by_folder else "\n"
+                sections.append(f"{heading}{separator}{list_text}")
 
         if hidden_total > 0:
             footer_lines.append(f"另有 {hidden_total} 项变更")

@@ -150,6 +150,7 @@
                 check_file_path: '',
                 check_file_detect_deletion: true,
                 check_file_recheck_delay: 60,
+                check_file_sample_interval: 30,
 
                 check_log_enabled: false,
                 check_log_path: '',
@@ -172,6 +173,14 @@
                 check_directory_exclude_keywords: [],
                 check_directory_report_path: '',
                 check_directory_recheck_delay: 60,
+                check_directory_sample_interval: 30,
+                check_directory_merge_enabled: false,
+                check_directory_merge_quiet: 150,
+                check_directory_merge_max_wait: 600,
+                check_directory_merge_min_interval: 600,
+                check_directory_group_by_folder: false,
+                check_directory_fold_volumes: false,
+                check_directory_fold_min: 3,
                 check_directory_action_keywords: {},
                 check_directory_detect_added: true,
                 check_directory_detect_removed: false,
@@ -570,6 +579,18 @@
             input +
             (options.help ? '<p class="field-help">' + options.help + '</p>' : '') +
             '<p class="field-error" data-error-for="' + escapeAttr(options.path) + '"></p>' +
+            '</div>'
+        );
+    }
+
+    function renderFormSubsection(title, description, body) {
+        return (
+            '<div class="form-subsection">' +
+            '<div class="form-subsection-head">' +
+            '<h4>' + escapeHtml(title) + '</h4>' +
+            (description ? '<p>' + escapeHtml(description) + '</p>' : '') +
+            '</div>' +
+            body +
             '</div>'
         );
     }
@@ -1037,16 +1058,34 @@
                     help: '支持绝对路径或相对路径；文件出现或消失时触发。',
                     span: 2
                 }) +
-                renderNumberField({
-                    path: 'monitor.check_file_recheck_delay',
-                    label: '二次检查延迟',
-                    value: monitor.check_file_recheck_delay,
-                    min: 0,
-                    step: 1,
-                    integer: true,
-                    suffix: '秒',
-                    help: '0 表示不等待二次确认。'
-                }) +
+                '</div>' +
+                renderFormSubsection(
+                    '文件稳定性检测',
+                    '发现变化后持续观察，文件在稳定时长内不再变化才确认触发。',
+                    '<div class="form-grid cols-2">' +
+                    renderNumberField({
+                        path: 'monitor.check_file_recheck_delay',
+                        label: '稳定时长',
+                        value: monitor.check_file_recheck_delay,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '文件连续稳定达到该时长后才确认触发；0 表示不等待。'
+                    }) +
+                    '<div data-show-when-window="monitor.check_file_recheck_delay">' +
+                    renderNumberField({
+                        path: 'monitor.check_file_sample_interval',
+                        label: '采样间隔',
+                        value: monitor.check_file_sample_interval,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '稳定性检测期间重复采样的间隔，实际间隔不超过稳定时长。'
+                    }) +
+                    '</div>' +
+                    '</div>'
+                ) +
+                '<div class="switch-grid" style="margin-top:14px">' +
                 renderSwitchField({
                     path: 'monitor.check_file_detect_deletion',
                     label: '检测文件删除',
@@ -1212,17 +1251,108 @@
                 '<span class="callout-icon">' + icon('info', 16) + '</span>' +
                 '<div>目录触发后是否继续运行由上方“持续监控模式”统一控制。</div>' +
                 '</div>' +
+                renderFormSubsection(
+                    '文件稳定性检测',
+                    '目录中的变化持续观察稳定后才确认触发；采样间隔实际不会超过稳定时长。',
+                    '<div class="form-grid cols-2">' +
+                    renderNumberField({
+                        path: 'monitor.check_directory_recheck_delay',
+                        label: '稳定时长',
+                        value: monitor.check_directory_recheck_delay,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '文件连续稳定达到该时长后才确认触发；0 表示不等待。'
+                    }) +
+                    '<div data-show-when-window="monitor.check_directory_recheck_delay">' +
+                    renderNumberField({
+                        path: 'monitor.check_directory_sample_interval',
+                        label: '采样间隔',
+                        value: monitor.check_directory_sample_interval,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '稳定性检测期间重复采样的间隔，实际间隔不超过稳定时长。'
+                    }) +
+                    '</div>' +
+                    '</div>'
+                ) +
+                renderFormSubsection(
+                    '智能合并',
+                    '短时间内的多次稳定性检测通过可合并为一条通知，整批真实明细和计数完整保留。',
+                    '<div class="switch-grid">' +
+                    renderSwitchField({
+                        path: 'monitor.check_directory_merge_enabled',
+                        label: '启用智能合并',
+                        checked: monitor.check_directory_merge_enabled,
+                        help: '关闭时每次稳定性检测通过即单独推送。'
+                    }) +
+                    '</div>' +
+                    '<div data-show-when-checked="monitor.check_directory_merge_enabled" style="margin-top:12px">' +
+                    '<div class="form-grid cols-3">' +
+                    renderNumberField({
+                        path: 'monitor.check_directory_merge_quiet',
+                        label: '静默时长',
+                        value: monitor.check_directory_merge_quiet,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '最后一次变化后，持续无新变化达到该时长才合并推送；不能大于最长等待。'
+                    }) +
+                    renderNumberField({
+                        path: 'monitor.check_directory_merge_max_wait',
+                        label: '最长等待',
+                        value: monitor.check_directory_merge_max_wait,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '从首次待推送变化起最多等待多久，到时立即合并推送；需大于 0。'
+                    }) +
+                    renderNumberField({
+                        path: 'monitor.check_directory_merge_min_interval',
+                        label: '推送最小间隔',
+                        value: monitor.check_directory_merge_min_interval,
+                        min: 0,
+                        step: 'any',
+                        suffix: '秒',
+                        help: '相邻两次合并推送的最小间隔；不能大于最长等待。'
+                    }) +
+                    '</div>' +
+                    '</div>'
+                ) +
+                renderFormSubsection(
+                    '报告整理',
+                    '分组与折叠只调整明细展示方式，不省略整批真实文件明细和计数。',
+                    '<div class="switch-grid">' +
+                    renderSwitchField({
+                        path: 'monitor.check_directory_group_by_folder',
+                        label: '分目录分组',
+                        checked: monitor.check_directory_group_by_folder,
+                        help: '按文件所在目录分组展示明细。'
+                    }) +
+                    renderSwitchField({
+                        path: 'monitor.check_directory_fold_volumes',
+                        label: '分卷折叠',
+                        checked: monitor.check_directory_fold_volumes,
+                        help: '同一卷内文件达到最低数量时折叠展示。'
+                    }) +
+                    '</div>' +
+                    '<div data-show-when-checked="monitor.check_directory_fold_volumes" style="margin-top:12px">' +
+                    '<div class="form-grid cols-2">' +
+                    renderNumberField({
+                        path: 'monitor.check_directory_fold_min',
+                        label: '分卷折叠最低数量',
+                        value: monitor.check_directory_fold_min,
+                        min: 2,
+                        step: 1,
+                        integer: true,
+                        suffix: '个',
+                        help: '每个卷至少包含多少个文件时才折叠；需为不小于 2 的整数。'
+                    }) +
+                    '</div>' +
+                    '</div>'
+                ) +
                 '<div class="form-grid cols-2" style="margin-top:14px">' +
-                renderNumberField({
-                    path: 'monitor.check_directory_recheck_delay',
-                    label: '二次确认延迟',
-                    value: monitor.check_directory_recheck_delay,
-                    min: 0,
-                    step: 1,
-                    integer: true,
-                    suffix: '秒',
-                    help: '检测到变化后等待指定秒数再次确认，0 表示直接触发。'
-                }) +
                 renderTextField({
                     path: 'monitor.check_directory_report_path',
                     label: '报告保存路径',
@@ -2026,6 +2156,27 @@
         if (input) input.placeholder = source === 'webdav' ? '/projects/output' : '/data/output 或 D:\\outputs';
     }
 
+    function syncConditionalFields(root) {
+        if (!root || !root.querySelectorAll) return;
+        root.querySelectorAll('[data-show-when-window]').forEach(function (block) {
+            var control = root.querySelector('[data-config="' + block.dataset.showWhenWindow + '"]');
+            var windowSeconds = control ? parseFloat(control.value) : 0;
+            var hidden = !(isFinite(windowSeconds) && windowSeconds > 0);
+            if (hidden && block.querySelector && block.querySelector('.field.has-error, .field-error.is-visible')) {
+                hidden = false;
+            }
+            block.hidden = hidden;
+        });
+        root.querySelectorAll('[data-show-when-checked]').forEach(function (block) {
+            var control = root.querySelector('[data-config="' + block.dataset.showWhenChecked + '"]');
+            var hidden = !(control && control.checked);
+            if (hidden && block.querySelector && block.querySelector('.field.has-error, .field-error.is-visible')) {
+                hidden = false;
+            }
+            block.hidden = hidden;
+        });
+    }
+
     function updateTimeoutUI(root) {
         root.querySelectorAll('[data-null-toggle]').forEach(function (toggle) {
             var field = toggle.closest('.duration-field');
@@ -2141,6 +2292,7 @@
         });
         root.querySelectorAll('[data-headers-editor]').forEach(syncHeadersModeUI);
         updateSourceUI(root);
+        syncConditionalFields(root);
         updateTimeoutUI(root);
         syncCustomPanels(root);
         syncIncludeOptions(root);
@@ -2157,6 +2309,7 @@
     function syncLive(root) {
         if (!root) return;
         renderConditionFlow(root);
+        syncConditionalFields(root);
         updateRetainedBody(root);
         syncJsonStatuses(root);
     }
@@ -2364,7 +2517,7 @@
             }
         });
 
-        function checkNumber(path, label, min, max, integer) {
+        function checkNumber(path, label, min, max, integer, exclusiveMin) {
             var input = root.querySelector('[data-config="' + path + '"]');
             var elementId = input ? input.id : '';
             var rawValue = U.getPath(config, path);
@@ -2377,15 +2530,52 @@
                 pushIssue(issues, path, label + '需为整数', elementId);
                 return;
             }
-            if (min !== undefined && number < min) {
-                pushIssue(issues, path, label + '不能小于 ' + min, elementId);
+            if (min !== undefined && (exclusiveMin ? number <= min : number < min)) {
+                pushIssue(
+                    issues,
+                    path,
+                    exclusiveMin ? label + '需大于 ' + min : label + '不能小于 ' + min,
+                    elementId
+                );
             } else if (max !== undefined && number > max) {
                 pushIssue(issues, path, label + '不能大于 ' + max, elementId);
             }
         }
 
-        checkNumber('monitor.check_file_recheck_delay', '二次检查延迟', 0, undefined, true);
-        checkNumber('monitor.check_directory_recheck_delay', '二次检查延迟', 0, undefined, true);
+        function checkRelationship(childPath, parentPath, childLabel, parentLabel) {
+            var childRaw = U.getPath(config, childPath);
+            var parentRaw = U.getPath(config, parentPath);
+            if (childRaw === '' || parentRaw === '' || childRaw === null || parentRaw === null ||
+                childRaw === undefined || parentRaw === undefined) {
+                return;
+            }
+            var child = Number(childRaw);
+            var parent = Number(parentRaw);
+            if (!isFinite(child) || !isFinite(parent) || child <= parent) return;
+            var input = root.querySelector('[data-config="' + childPath + '"]');
+            pushIssue(issues, childPath, childLabel + '不能大于' + parentLabel, input ? input.id : '');
+        }
+
+        checkNumber('monitor.check_file_recheck_delay', '稳定时长', 0, undefined, false);
+        checkNumber('monitor.check_file_sample_interval', '采样间隔', 0, undefined, false, true);
+        checkNumber('monitor.check_directory_recheck_delay', '稳定时长', 0, undefined, false);
+        checkNumber('monitor.check_directory_sample_interval', '采样间隔', 0, undefined, false, true);
+        checkNumber('monitor.check_directory_merge_quiet', '静默时长', 0, undefined, false);
+        checkNumber('monitor.check_directory_merge_max_wait', '最长等待', 0, undefined, false, true);
+        checkNumber('monitor.check_directory_merge_min_interval', '推送最小间隔', 0, undefined, false);
+        checkNumber('monitor.check_directory_fold_min', '分卷折叠最低数量', 2, undefined, true);
+        checkRelationship(
+            'monitor.check_directory_merge_quiet',
+            'monitor.check_directory_merge_max_wait',
+            '静默时长',
+            '最长等待'
+        );
+        checkRelationship(
+            'monitor.check_directory_merge_min_interval',
+            'monitor.check_directory_merge_max_wait',
+            '推送最小间隔',
+            '最长等待'
+        );
         checkNumber('monitor.check_gpu_power_threshold', '功耗阈值', 0, undefined, false);
         checkNumber('monitor.check_gpu_power_consecutive_checks', '连续检测次数', 1, undefined, true);
         checkNumber('monitor.check_http_expected_status', '期望状态码', 100, 599, true);
@@ -2439,6 +2629,7 @@
                 }
             }
         });
+        syncConditionalFields(root);
     }
 
     function commitTagEntries(container) {

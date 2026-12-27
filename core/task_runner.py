@@ -28,6 +28,9 @@ from core.task_monitor import get_monitors
 
 logger = logging.getLogger(__name__)
 
+# 无独立事件时周期探测热配置更新的上限（秒），避免以原 0.05s 频率忙轮询。
+CONFIG_RECHECK_INTERVAL = 0.5
+
 
 def release_training_monitor(training_monitor) -> None:
     """释放训练监控器持有的文件源/索引/会话等资源"""
@@ -180,6 +183,17 @@ class TaskRunner:
 
     @staticmethod
     def _monitor_due_time(monitor: Any) -> Optional[float]:
+        next_due = getattr(monitor, 'next_due_time', None)
+        if callable(next_due):
+            try:
+                value = next_due()
+            except Exception:
+                value = None
+            if value is not None:
+                try:
+                    return float(value)
+                except (TypeError, ValueError):
+                    pass
         delay = getattr(monitor, 'recheck_delay', None)
         timestamp = getattr(monitor, '_pending_timestamp', None)
         if timestamp is None or delay is None:
@@ -221,7 +235,9 @@ class TaskRunner:
             return False
         return (time.monotonic() - self.started_at) >= timeout
 
-    def _run_checks(self, enabled_monitors: List[Any]) -> List[Tuple[Any, Any]]:
+    def _run_checks(self,
+                    enabled_monitors: List[Any],
+                    sample_only: bool = False) -> List[Tuple[Any, Any]]:
         if not enabled_monitors:
             return []
 
@@ -229,7 +245,11 @@ class TaskRunner:
 
         def worker(monitor):
             try:
-                outcome = monitor.check()
+                sampler = getattr(monitor, 'sample', None) if sample_only else None
+                if callable(sampler):
+                    outcome = sampler()
+                else:
+                    outcome = monitor.check()
                 if isinstance(outcome, bool):
                     outcome = (outcome, '监控触发', None)
                 elif outcome is None:
@@ -490,11 +510,13 @@ class TaskRunner:
                 full_due = now_mono >= poll_deadline - 1e-6
 
                 if not full_due and not recheck_due:
-                    wait_time = min(0.05, max(0.001, poll_deadline - time.monotonic()))
+                    wait_until = poll_deadline - time.monotonic()
                     if recheck_at is not None:
-                        recheck_remaining = recheck_at - time.time()
-                        if recheck_remaining > 0:
-                            wait_time = min(wait_time, max(0.001, recheck_remaining))
+                        wait_until = min(wait_until, recheck_at - time.time())
+                    wait_time = max(
+                        0.001,
+                        min(wait_until, CONFIG_RECHECK_INTERVAL),
+                    )
                     self.stop_event.wait(wait_time)
                     continue
 
@@ -532,7 +554,7 @@ class TaskRunner:
                         results = self._run_checks(enabled)
                     else:
                         due_monitors = self._due_monitors(monitors or enabled)
-                        results = self._run_checks(due_monitors)
+                        results = self._run_checks(due_monitors, sample_only=True)
 
                     if self.stop_event.is_set():
                         return

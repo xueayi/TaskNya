@@ -35,6 +35,9 @@ _MONITOR_BOOL_FIELDS = {
     "check_directory_detect_removed",
     "check_directory_detect_modified",
     "check_directory_continuous_mode",
+    "check_directory_merge_enabled",
+    "check_directory_group_by_folder",
+    "check_directory_fold_volumes",
     "continuous_mode",
     "check_http_enabled",
     "check_api_enabled",
@@ -161,42 +164,91 @@ def _parse_duration(value: Any, *, allow_none: bool = False, positive: bool = Fa
         return None
     if isinstance(value, bool):
         raise ValueError(f"无法解析时间值: {value!r}")
-    numeric_hint = None
+
+    numeric = None
     if isinstance(value, (int, float)):
-        numeric_hint = float(value)
+        numeric = float(value)
     elif isinstance(value, str):
         text = value.strip().lower()
-        if text.endswith("s"):
-            text = text[:-1].strip()
-        try:
-            numeric_hint = float(text)
-        except ValueError:
-            pass
-    if numeric_hint is not None:
-        if not math.isfinite(numeric_hint):
+        candidate = text[:-1].strip() if text.endswith("s") else text
+        if candidate:
+            try:
+                numeric = float(candidate)
+            except ValueError:
+                numeric = None
+
+    if numeric is not None:
+        if not math.isfinite(numeric):
             raise ValueError(f"时间值无效: {value!r}")
-        if numeric_hint < 0:
+        if numeric < 0:
             raise ValueError(f"时间间隔不能为负数: {value!r}")
+        if allow_none and numeric == 0:
+            return None
+        if positive and numeric <= 0:
+            raise ValueError(f"时间间隔必须大于 0: {value!r}")
+        return int(numeric) if numeric.is_integer() else numeric
 
     parsed = parse_time_to_seconds(value)
-    fractional = (
-        numeric_hint
-        if numeric_hint is not None and 0 < numeric_hint < 1
-        else None
-    )
     if allow_none and parsed == 0:
-        return fractional
+        return None
     if positive and parsed <= 0:
-        if fractional is not None:
-            return fractional
         raise ValueError(f"时间间隔必须大于 0: {value!r}")
-    if allow_zero and parsed == 0:
-        return fractional if fractional is not None else 0
     if parsed < 0:
         raise ValueError(f"时间间隔不能为负数: {value!r}")
-    if parsed == 0 and fractional is not None:
-        return fractional
     return parsed
+
+
+def normalize_monitor_sampling_fields(monitor: Dict[str, Any]) -> None:
+    """规范化并校验文件稳定性检测、采样间隔与智能合并字段。"""
+    if not isinstance(monitor, dict):
+        raise ValueError("monitor 必须是对象")
+
+    for field in (
+        "check_directory_recheck_delay",
+        "check_file_recheck_delay",
+        "check_directory_merge_quiet",
+        "check_directory_merge_min_interval",
+    ):
+        if field in monitor:
+            monitor[field] = _parse_duration(monitor[field], allow_zero=True)
+
+    for field in (
+        "check_directory_sample_interval",
+        "check_file_sample_interval",
+        "check_directory_merge_max_wait",
+    ):
+        if field in monitor:
+            monitor[field] = _parse_duration(monitor[field], positive=True)
+
+    if "check_directory_fold_min" in monitor:
+        monitor["check_directory_fold_min"] = _to_int(
+            monitor["check_directory_fold_min"], minimum=2
+        )
+
+    merge_fields = (
+        "check_directory_merge_quiet",
+        "check_directory_merge_max_wait",
+        "check_directory_merge_min_interval",
+    )
+    if not any(field in monitor for field in merge_fields):
+        return
+
+    defaults = DEFAULT_CONFIG.get("monitor", {})
+    max_wait = monitor.get(
+        "check_directory_merge_max_wait",
+        defaults.get("check_directory_merge_max_wait"),
+    )
+    if max_wait is None or max_wait <= 0:
+        raise ValueError("check_directory_merge_max_wait 必须大于 0")
+    for child_field in (
+        "check_directory_merge_quiet",
+        "check_directory_merge_min_interval",
+    ):
+        child = monitor.get(child_field, defaults.get(child_field))
+        if child is not None and child > max_wait:
+            raise ValueError(
+                f"{child_field} 不能大于 check_directory_merge_max_wait"
+            )
 
 
 def _parse_json_object(value: Any, field_name: str) -> Dict[str, Any]:
@@ -529,9 +581,7 @@ class ConfigManager:
             if "timeout" in monitor:
                 monitor["timeout"] = _parse_duration(monitor["timeout"], allow_none=True)
 
-            for field in ("check_directory_recheck_delay", "check_file_recheck_delay"):
-                if field in monitor:
-                    monitor[field] = _parse_duration(monitor[field])
+            normalize_monitor_sampling_fields(monitor)
 
             if "check_gpu_power_threshold" in monitor:
                 monitor["check_gpu_power_threshold"] = _to_float(monitor["check_gpu_power_threshold"], minimum=0)

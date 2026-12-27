@@ -21,7 +21,8 @@ DEFAULT_CONFIG = {
         "check_file_enabled": False,
         "check_file_path": "/tmp/test_file.txt",
         "check_file_detect_deletion": True,  # 是否检测文件删除
-        "check_file_recheck_delay": 60,  # 二次检查延迟（秒），0=禁用
+        "check_file_recheck_delay": 60,  # 文件稳定性检测窗口（秒），0=不等待
+        "check_file_sample_interval": 30,  # 稳定性检测采样间隔（秒），有效值不超过稳定窗口
         
         # 日志检查
         "check_log_enabled": False,
@@ -46,7 +47,15 @@ DEFAULT_CONFIG = {
         "check_directory_include_folders": False,  # 是否检测文件夹变化
         "check_directory_exclude_keywords": ["年报", "测试用素材", "往期周报", "视频模板"],  # 排除路径关键词
         "check_directory_report_path": "",  # 报告路径，None=扫描目录下
-        "check_directory_recheck_delay": 60,  # 二次检查延迟（秒），0=禁用
+        "check_directory_recheck_delay": 60,  # 文件稳定性检测窗口（秒），0=不等待
+        "check_directory_sample_interval": 30,  # 稳定性检测采样间隔（秒），有效值不超过稳定窗口
+        "check_directory_merge_enabled": False,  # 智能合并开关
+        "check_directory_merge_quiet": 150,  # 智能合并静默时长（秒）
+        "check_directory_merge_max_wait": 600,  # 智能合并最长等待（秒）
+        "check_directory_merge_min_interval": 600,  # 合并推送最小间隔（秒）
+        "check_directory_group_by_folder": False,  # 报告按目录分组
+        "check_directory_fold_volumes": False,  # 报告按卷折叠
+        "check_directory_fold_min": 3,  # 分卷折叠最低文件数（整数，>=2）
         "check_directory_action_keywords": {
             "准备压制视频了哦(๑•̀ㅂ•́)ﻭ✧": ["无字幕"],
             "压制视频已上传(◦˙▽˙◦)": ["x264"],

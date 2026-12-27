@@ -4,10 +4,11 @@
 """
 
 import copy
+import math
 import re
 from typing import Any, Dict, Iterable, Optional
 
-from core.config import ConfigManager, DEFAULT_CONFIG
+from core.config import ConfigManager, DEFAULT_CONFIG, normalize_monitor_sampling_fields
 from core.task_models import TaskValidationError
 from core.utils.anime_quote import body_contains_anime_quote
 
@@ -311,6 +312,27 @@ def normalize_config(raw_config: Any,
         if is_new_task or delay_key not in base_monitor or base_monitor.get(delay_key) in (None, ''):
             monitor[delay_key] = 60
 
+    # 稳定性检测采样与目录智能合并字段：旧配置缺少时补齐默认值
+    sampling_defaults = DEFAULT_CONFIG.get('monitor', {})
+    for key in (
+        'check_file_sample_interval',
+        'check_directory_sample_interval',
+        'check_directory_merge_enabled',
+        'check_directory_merge_quiet',
+        'check_directory_merge_max_wait',
+        'check_directory_merge_min_interval',
+        'check_directory_group_by_folder',
+        'check_directory_fold_volumes',
+        'check_directory_fold_min',
+    ):
+        if key not in monitor or monitor.get(key) in (None, ''):
+            monitor[key] = copy.deepcopy(sampling_defaults.get(key))
+
+    try:
+        normalize_monitor_sampling_fields(monitor)
+    except (ValueError, TypeError) as exc:
+        raise TaskValidationError(f'monitor 稳定性检测/合并配置无效: {exc}') from exc
+
     # 条件模式：显式提交优先，其次继承基准配置，默认单条件
     if 'condition_mode' in raw_monitor:
         condition_mode = raw_monitor.get('condition_mode')
@@ -438,9 +460,21 @@ def parse_seconds(value: Any, default: float = 0.0) -> float:
         return default
     if isinstance(value, (int, float)):
         return max(0.0, float(value))
+    text = str(value).strip()
+    if not text:
+        return default
+    candidate = text[:-1].strip() if text.lower().endswith('s') else text
+    try:
+        numeric = float(candidate)
+    except ValueError:
+        numeric = None
+    if numeric is not None:
+        if not math.isfinite(numeric) or numeric < 0:
+            return default
+        return numeric
     try:
         from core.utils.time_parser import parse_time_to_seconds
-        return max(0.0, float(parse_time_to_seconds(str(value))))
+        return max(0.0, float(parse_time_to_seconds(text)))
     except Exception:
         return default
 
@@ -459,6 +493,18 @@ def ensure_legacy_defaults(config: Dict[str, Any]) -> Dict[str, Any]:
         monitor['check_directory_source'] = 'path'
     for key in ('webdav_url', 'webdav_username', 'webdav_password'):
         monitor.setdefault(key, '')
+    for key in (
+        'check_file_sample_interval',
+        'check_directory_sample_interval',
+        'check_directory_merge_enabled',
+        'check_directory_merge_quiet',
+        'check_directory_merge_max_wait',
+        'check_directory_merge_min_interval',
+        'check_directory_group_by_folder',
+        'check_directory_fold_volumes',
+        'check_directory_fold_min',
+    ):
+        monitor.setdefault(key, copy.deepcopy(DEFAULT_CONFIG['monitor'][key]))
     generic = result.setdefault('generic_webhook', {})
     generic.setdefault('style', 'custom')
     if generic.get('include_anime_quote') is None or generic.get('include_anime_quote') == '':

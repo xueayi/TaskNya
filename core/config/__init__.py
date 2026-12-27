@@ -8,6 +8,7 @@ from core.config.config_manager import (
     mask_config,
     restore_masked_config,
     is_masked_value,
+    normalize_monitor_sampling_fields,
 )
 
 __all__ = [
@@ -17,4 +18,5 @@ __all__ = [
     'mask_config',
     'restore_masked_config',
     'is_masked_value',
+    'normalize_monitor_sampling_fields',
 ]

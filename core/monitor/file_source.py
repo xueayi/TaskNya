@@ -104,11 +104,15 @@ class SourceEntry:
         return self.mtime_ns if self.mtime_ns is not None else self.mtime
 
     def same_state(self, other: "SourceEntry") -> bool:
-        return (
-            self.is_dir == other.is_dir
-            and self.size == other.size
-            and self.mtime_key() == other.mtime_key()
-        )
+        if (
+            self.is_dir != other.is_dir
+            or self.size != other.size
+            or self.mtime_key() != other.mtime_key()
+        ):
+            return False
+        if self.etag and other.etag and self.etag != other.etag:
+            return False
+        return True
 
     def __eq__(self, other: Any) -> bool:
         if not isinstance(other, SourceEntry):
@@ -165,7 +169,13 @@ class StatInfo:
     etag: Optional[str] = None
 
     def signature(self) -> Tuple[Any, ...]:
-        return (self.exists, self.is_dir, self.size, self.mtime_ns if self.mtime_ns is not None else self.mtime)
+        return (
+            self.exists,
+            self.is_dir,
+            self.size,
+            self.mtime_ns if self.mtime_ns is not None else self.mtime,
+            self.etag,
+        )
 
 
 @dataclass
@@ -185,6 +195,7 @@ class ScanResult:
     elapsed: float = 0.0
     sync_token: Optional[str] = None
     token_invalid: bool = False
+    observed_dirs: Set[str] = field(default_factory=set)
 
 
 def _normalize_keywords(keywords: Any) -> List[str]:
@@ -662,6 +673,55 @@ class LocalFileSource:
             return [future.result() for future in futures]
         return [_stat_one(rel) for rel in rels]
 
+    def stat_entries(self, rel_paths: Iterable[str]) -> Dict[str, StatInfo]:
+        """定向采样待确认路径。任一路径异常均抛 SourceError，不误判为删除。"""
+        if not self.root or not os.path.isdir(self.root):
+            raise SourceNotFound("目录不存在: %s" % self.root)
+        try:
+            root_stat = os.stat(self.root)
+        except OSError as exc:
+            raise SourceError("读取目录状态失败: %s" % exc) from exc
+        if not stat_module.S_ISDIR(root_stat.st_mode):
+            raise SourceNotFound("目录不存在: %s" % self.root)
+
+        results: Dict[str, StatInfo] = {}
+        for raw_path in rel_paths:
+            if raw_path is None:
+                continue
+            rel = normalize_rel_path(str(raw_path))
+            if rel in results:
+                continue
+            abs_path = self._abs_path(rel)
+            try:
+                st = os.stat(abs_path)
+                is_dir = stat_module.S_ISDIR(st.st_mode) and not os.path.islink(abs_path)
+                results[rel] = StatInfo(
+                    exists=True,
+                    is_dir=is_dir,
+                    size=0 if is_dir else int(st.st_size),
+                    mtime=float(st.st_mtime),
+                    mtime_ns=int(st.st_mtime_ns),
+                )
+            except (FileNotFoundError, NotADirectoryError):
+                self._guard_missing_on_mount(abs_path)
+                results[rel] = StatInfo(exists=False)
+            except OSError as exc:
+                raise SourceError("读取文件状态失败: %s" % exc) from exc
+        return results
+
+    @staticmethod
+    def _guard_missing_on_mount(abs_path: str):
+        parent = os.path.dirname(abs_path)
+        try:
+            if parent and os.path.ismount(parent):
+                with os.scandir(parent) as entries:
+                    if next(entries, None) is None:
+                        raise SourceError("挂载目录为空或已断开，跳过删除")
+        except SourceError:
+            raise
+        except OSError:
+            pass
+
     def _diff_local_dir(
         self,
         rel: str,
@@ -837,6 +897,7 @@ class LocalFileSource:
         entries: Dict[str, SourceEntry] = {}
         dir_updates: Dict[str, DirRecord] = {}
         removed_paths: Set[str] = set()
+        observed_dirs: Set[str] = set()
         errors: List[str] = []
         batches = 0
         seen_dirs: Set[str] = set()
@@ -926,6 +987,7 @@ class LocalFileSource:
                 known_entry_paths = None
                 if all_entry_paths_by_parent is not None:
                     known_entry_paths = all_entry_paths_by_parent.get(rel, set())
+                observed_dirs.add(rel)
                 children, _child_count = self._diff_local_dir(
                     rel,
                     dir_record,
@@ -954,6 +1016,7 @@ class LocalFileSource:
             entries=entries,
             dirs=dir_updates,
             removed_paths=removed_paths,
+            observed_dirs=observed_dirs,
             is_delta=True,
             complete=complete,
             error="; ".join(errors[:3]) if errors else None,
@@ -1185,6 +1248,13 @@ class WebDAVFileSource:
             )
         except requests.RequestException as exc:
             raise SourceError("WebDAV请求失败: %s" % exc.__class__.__name__, retryable=True) from exc
+
+    def _entry_url(self, rel_path: str, directory: bool = False) -> str:
+        text = str(rel_path or "")
+        if text.startswith(("http://", "https://")):
+            return text
+        rel = normalize_rel_path(text.lstrip("/"))
+        return join_webdav_url(self.root_url, rel, directory=directory)
 
     def _href_to_rel(self, href: Optional[str], request_url: str) -> Optional[str]:
         if not href:
@@ -1531,7 +1601,7 @@ class WebDAVFileSource:
             rel = None
         else:
             rel = normalize_rel_path(str(rel_path).lstrip("/"))
-            url = join_webdav_url(self.base_url, rel, directory=False)
+            url = self._entry_url(rel, directory=False)
         try:
             responses, _xml_root = self._propfind(url, depth=0)
         except SourceNotFound:
@@ -1540,8 +1610,112 @@ class WebDAVFileSource:
             if exc.status_code == 404:
                 return StatInfo(exists=False)
             raise
+        if any(item.partial for item in responses):
+            raise SourceError("WebDAV定向采样结果不完整")
         for item in responses:
             if item.rel is not None and rel is not None and item.rel != rel and item.rel != "":
+                continue
+            if item.removed or not item.present:
+                continue
+            return StatInfo(
+                exists=True,
+                is_dir=item.is_dir,
+                size=0 if item.is_dir else item.size,
+                mtime=item.mtime,
+                mtime_ns=int(item.mtime * 1_000_000_000),
+                etag=item.etag,
+            )
+        return StatInfo(exists=False)
+
+    def stat_many(self, rel_paths: Iterable[str]) -> Dict[str, StatInfo]:
+        """定向采样多个远程路径。
+
+        同一父目录下多个待确认路径合并为一次 Depth: 1 PROPFIND，
+        父目录下仅单个路径时使用 Depth: 0 PROPFIND，避免 N+1。
+        """
+        requested: List[str] = []
+        seen: Set[str] = set()
+        for raw_path in rel_paths:
+            if raw_path is None:
+                continue
+            rel = normalize_rel_path(str(raw_path).lstrip("/"))
+            if rel in seen:
+                continue
+            seen.add(rel)
+            requested.append(rel)
+
+        results: Dict[str, StatInfo] = {rel: StatInfo(exists=False) for rel in requested}
+        if not requested:
+            return results
+
+        groups: Dict[str, List[str]] = {}
+        for rel in requested:
+            groups.setdefault(parent_of(rel), []).append(rel)
+
+        if len(groups) > 1 and self.max_workers > 1:
+            executor = self._get_executor()
+            futures = [
+                executor.submit(self._stat_group, parent_rel, paths)
+                for parent_rel, paths in groups.items()
+            ]
+            for future in futures:
+                results.update(future.result())
+        else:
+            for parent_rel, paths in groups.items():
+                results.update(self._stat_group(parent_rel, paths))
+        return results
+
+    def _stat_group(self, parent_rel: str, rels: List[str]) -> Dict[str, StatInfo]:
+        if len(rels) == 1:
+            rel = rels[0]
+            return {rel: self._stat_single(rel)}
+
+        group_result: Dict[str, StatInfo] = {rel: StatInfo(exists=False) for rel in rels}
+        url = self._entry_url(parent_rel, directory=True)
+        try:
+            responses, _xml_root = self._propfind(url, depth=1)
+        except SourceNotFound:
+            if not parent_rel:
+                raise
+            return group_result
+        except SourceError as exc:
+            if exc.status_code == 404 and parent_rel:
+                return group_result
+            raise
+
+        if any(item.partial for item in responses):
+            raise SourceError("WebDAV定向采样结果不完整")
+        wanted = set(rels)
+        for item in responses:
+            if item.rel not in wanted:
+                continue
+            if item.removed or not item.present:
+                continue
+            group_result[item.rel] = StatInfo(
+                exists=True,
+                is_dir=item.is_dir,
+                size=0 if item.is_dir else item.size,
+                mtime=item.mtime,
+                mtime_ns=int(item.mtime * 1_000_000_000),
+                etag=item.etag,
+            )
+        return group_result
+
+    def _stat_single(self, rel: str) -> StatInfo:
+        try:
+            responses, _xml_root = self._propfind(
+                self._entry_url(rel, directory=False), depth=0
+            )
+        except SourceNotFound:
+            return StatInfo(exists=False)
+        except SourceError as exc:
+            if exc.status_code == 404:
+                return StatInfo(exists=False)
+            raise
+        if any(item.partial for item in responses):
+            raise SourceError("WebDAV定向采样结果不完整")
+        for item in responses:
+            if item.rel is not None and item.rel != rel and item.rel != "":
                 continue
             if item.removed or not item.present:
                 continue

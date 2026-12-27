@@ -28,6 +28,8 @@ from core.monitor.file_source import (
     WebDAVFileSource,
     normalize_rel_path,
 )
+from core.monitor.directory_merge import DirectoryMergeBuffer
+from core.monitor.sampling import effective_sample_interval, parse_bool
 from core.monitor.source_index import SourceIndex, get_data_dir, make_index_path
 
 logger = logging.getLogger(__name__)
@@ -84,6 +86,8 @@ class _PendingItem:
     signature: Tuple[Any, ...]
     first_seen: float
     last_seen: float
+    entry: Optional[SourceEntry] = None
+    next_sample_at: Optional[float] = None
 
 
 def _extract_config(config: Dict[str, Any]) -> Tuple[Dict[str, Any], Dict[str, Any]]:
@@ -208,6 +212,38 @@ class DirectoryMonitor(BaseMonitor):
         self.recheck_delay = _parse_delay(
             monitor_cfg.get("check_directory_recheck_delay", 60), 60.0
         )
+        self.sample_interval = _parse_delay(
+            monitor_cfg.get("check_directory_sample_interval", 30), 30.0
+        )
+        self.merge_enabled = parse_bool(
+            monitor_cfg.get("check_directory_merge_enabled", False), False
+        )
+        self.merge_quiet = _parse_delay(
+            monitor_cfg.get("check_directory_merge_quiet", 150), 150.0
+        )
+        self.merge_max_wait = _parse_delay(
+            monitor_cfg.get("check_directory_merge_max_wait", 600), 600.0
+        )
+        self.merge_min_interval = _parse_delay(
+            monitor_cfg.get("check_directory_merge_min_interval", 600), 600.0
+        )
+        self.group_by_folder = parse_bool(
+            monitor_cfg.get("check_directory_group_by_folder", False), False
+        )
+        self.fold_volumes = parse_bool(
+            monitor_cfg.get("check_directory_fold_volumes", False), False
+        )
+        raw_fold_min = monitor_cfg.get("check_directory_fold_min", 3)
+        try:
+            if raw_fold_min in (None, ""):
+                self.fold_min = 3
+            else:
+                parsed_fold_min = int(raw_fold_min)
+                self.fold_min = (
+                    3 if parsed_fold_min < 1 else max(2, parsed_fold_min)
+                )
+        except (TypeError, ValueError):
+            self.fold_min = 3
         self.action_keywords = monitor_cfg.get("check_directory_action_keywords", {})
         if not isinstance(self.action_keywords, dict):
             self.action_keywords = {}
@@ -258,6 +294,11 @@ class DirectoryMonitor(BaseMonitor):
         self._pending_changes: Optional[List[FileChange]] = None
         self._pending_timestamp: Optional[float] = None
         self._pending: Dict[Tuple[str, str], _PendingItem] = {}
+        self._merge_buffer = DirectoryMergeBuffer(
+            quiet=self.merge_quiet,
+            max_wait=self.merge_max_wait,
+            min_interval=self.merge_min_interval,
+        )
         self._initialized = False
         self._baseline_ready = False
         self._recovering = False
@@ -284,15 +325,28 @@ class DirectoryMonitor(BaseMonitor):
 
     @property
     def pending_count(self) -> int:
-        return len(self._pending)
+        return len(self._pending) + len(self._merge_buffer)
 
     @property
     def scanned_count(self) -> int:
         return self._scanned_count
 
     @property
+    def effective_sample_interval(self) -> float:
+        return effective_sample_interval(self.recheck_delay, self.sample_interval)
+
+    @property
     def last_error(self) -> Optional[str]:
         return self._source_error
+
+    def _has_outstanding(self) -> bool:
+        return bool(self._pending or self._merge_buffer)
+
+    def _pending_paths(self) -> Set[str]:
+        paths = {key[1] for key in self._pending.keys()}
+        if self.merge_enabled:
+            paths |= self._merge_buffer.paths()
+        return paths
 
     @property
     def _last_snapshot(self) -> Optional[DirectorySnapshot]:
@@ -428,13 +482,17 @@ class DirectoryMonitor(BaseMonitor):
 
     def _clear_pending_state(self):
         self._pending.clear()
+        self._merge_buffer.clear()
         self._pending_changes = None
         self._pending_timestamp = None
 
     def _pending_recheck_dirs(self) -> Set[str]:
         """返回待确认项所在的父目录，用于事件加速时逐项复核。"""
         dirs: Set[str] = set()
-        for _change_type, path in self._pending.keys():
+        paths = {key[1] for key in self._pending.keys()}
+        if self.merge_enabled:
+            paths |= self._merge_buffer.paths()
+        for path in paths:
             if not path or "/" not in path:
                 dirs.add("")
             else:
@@ -602,7 +660,14 @@ class DirectoryMonitor(BaseMonitor):
         info = self._entry_to_file_info(entry)
         action = self._suggest_action(info.name, change_type)
         change = FileChange(change_type=change_type, file_info=info, suggested_action=action)
-        signature = (change_type, info.path, info.size, entry.mtime_key())
+        signature = (
+            change_type,
+            info.path,
+            bool(entry.is_dir),
+            int(entry.size or 0),
+            entry.mtime_key(),
+            entry.etag if entry.etag else None,
+        )
         return change, signature
 
     def _removed_change(
@@ -611,8 +676,27 @@ class DirectoryMonitor(BaseMonitor):
         info = self._entry_to_file_info(old)
         action = self._suggest_action(info.name, "removed")
         change = FileChange(change_type="removed", file_info=info, suggested_action=action)
-        signature = ("removed", info.path, info.size, old.mtime_key())
+        signature = (
+            "removed",
+            info.path,
+            bool(old.is_dir),
+            int(old.size or 0),
+            old.mtime_key(),
+            old.etag if old.etag else None,
+        )
         return change, signature
+
+    @staticmethod
+    def _state_to_entry(rel: str, state: StatInfo) -> SourceEntry:
+        return SourceEntry(
+            path=rel,
+            size=0 if state.is_dir else int(state.size or 0),
+            mtime=float(state.mtime or 0.0),
+            mtime_ns=state.mtime_ns,
+            is_dir=bool(state.is_dir),
+            etag=state.etag,
+            parent=_parent_of(rel),
+        )
 
     def _compute_full_changes(
         self, current_entries: Dict[str, SourceEntry]
@@ -683,6 +767,7 @@ class DirectoryMonitor(BaseMonitor):
         result_entries: Dict[str, SourceEntry],
     ):
         upserts: Dict[str, SourceEntry] = {}
+        dir_upserts: Dict[str, DirRecord] = {}
         delete_paths: List[str] = []
         delete_dir_prefixes: List[str] = []
         for change in changes:
@@ -693,13 +778,24 @@ class DirectoryMonitor(BaseMonitor):
                     entry = self._index.get_entry(path)
                 if entry is not None:
                     upserts[path] = entry
+                    if entry.is_dir:
+                        mtime_ns = (
+                            entry.mtime_ns
+                            if entry.mtime_ns is not None
+                            else int(float(entry.mtime or 0.0) * 1_000_000_000)
+                        )
+                        dir_upserts[path] = DirRecord(
+                            path, int(mtime_ns), 0, _parent_of(path)
+                        )
             elif change.change_type == "removed":
                 delete_paths.append(path)
                 delete_dir_prefixes.append(path)
-        if upserts:
-            self._index.upsert_entries(upserts.values())
         if delete_dir_prefixes:
             self._index.delete_dirs_under(delete_dir_prefixes)
+        if upserts:
+            self._index.upsert_entries(upserts.values())
+        if dir_upserts:
+            self._index.upsert_dirs(dir_upserts)
         if delete_paths:
             existing_after_delete = [
                 path for path in delete_paths if path not in upserts
@@ -750,16 +846,42 @@ class DirectoryMonitor(BaseMonitor):
                 desired[path] = record
         self._index.replace_dirs(desired)
 
-    def _process_scan_result(
-        self,
-        result: ScanResult,
-        now: float,
-    ) -> Tuple[bool, str, Optional[str]]:
-        if result.is_delta:
-            all_changes = self._compute_delta_changes(result)
-        else:
-            all_changes = self._compute_full_changes(result.entries)
+    def _refresh_pending_metadata(self):
+        changes = [item.change for item in self._pending.values()]
+        if self.merge_enabled:
+            changes.extend(item.change for item in self._merge_buffer.items())
+        self._pending_changes = changes if changes else None
+        stamps = [item.first_seen for item in self._pending.values()]
+        if self.merge_enabled:
+            stamps.extend(item.stable_at for item in self._merge_buffer.items())
+        self._pending_timestamp = min(stamps) if stamps else None
 
+    def _refresh_status(self):
+        self._status = "rechecking" if self._has_outstanding() else "running"
+
+    @staticmethod
+    def _sort_changes(changes: List[FileChange]) -> List[FileChange]:
+        type_order = {"added": 0, "removed": 1, "modified": 2}
+        changes.sort(
+            key=lambda change: (
+                type_order.get(change.change_type, 9),
+                change.file_info.path,
+            )
+        )
+        return changes
+
+    def _waiting_method(self) -> str:
+        if self.merge_enabled and self._merge_buffer:
+            return "等待合并"
+        return "等待二次确认"
+
+    def _ingest_changes(
+        self,
+        all_changes: List[Tuple[FileChange, Tuple[Any, ...]]],
+        entries_map: Dict[str, SourceEntry],
+        now: float,
+        observed_paths: Optional[Set[str]] = None,
+    ) -> Tuple[List[FileChange], bool]:
         reportable = [
             pair for pair in all_changes if self._change_is_reportable(pair[0].change_type)
         ]
@@ -769,77 +891,359 @@ class DirectoryMonitor(BaseMonitor):
             if not self._change_is_reportable(change.change_type)
         ]
 
-        index_changed = False
-        if silent_changes:
-            index_changed = (
-                self._apply_changes_to_index(silent_changes, result.entries) or index_changed
-            )
-
         current_map: Dict[Tuple[str, str], Tuple[FileChange, Tuple[Any, ...]]] = {}
         for change, signature in reportable:
             current_map[(change.change_type, change.file_info.path)] = (change, signature)
 
-        confirmed: List[FileChange] = []
-        if self.recheck_delay <= 0:
-            confirmed = [change for change, _sig in reportable]
-            self._pending.clear()
-        else:
-            for key in list(self._pending.keys()):
-                if key not in current_map:
-                    del self._pending[key]
-            for key, (change, signature) in current_map.items():
-                item = self._pending.get(key)
-                if item is not None and item.signature == signature:
-                    item.last_seen = now
-                    if now - item.first_seen >= self.recheck_delay:
-                        confirmed.append(change)
-                        del self._pending[key]
-                else:
-                    self._pending[key] = _PendingItem(
-                        change=change,
-                        signature=signature,
-                        first_seen=now,
-                        last_seen=now,
-                    )
+        def _in_scope(path: str) -> bool:
+            return observed_paths is None or path in observed_paths
 
-        if confirmed:
-            index_changed = (
-                self._apply_changes_to_index(confirmed, result.entries) or index_changed
+        for key in list(self._pending.keys()):
+            if _in_scope(key[1]) and key not in current_map:
+                del self._pending[key]
+        if self.merge_enabled and self._merge_buffer:
+            for key in list(self._merge_buffer.keys()):
+                if _in_scope(key[1]) and key not in current_map:
+                    self._merge_buffer.discard(key)
+
+        confirmed: List[FileChange] = []
+        confirmed_entries: Dict[str, SourceEntry] = {}
+        effective = self.effective_sample_interval
+
+        for key, (change, signature) in current_map.items():
+            path = change.file_info.path
+            entry = entries_map.get(path)
+            if self.merge_enabled and self._merge_buffer.contains(key):
+                existing = self._merge_buffer.get(key)
+                if existing is not None and existing.signature == signature:
+                    existing.change = change
+                    if entry is not None:
+                        existing.entry = entry
+                    continue
+                self._merge_buffer.discard(key)
+
+            item = self._pending.get(key)
+            if item is not None and item.signature == signature:
+                item.last_seen = now
+                item.change = change
+                if entry is not None:
+                    item.entry = entry
+                if self.recheck_delay <= 0:
+                    confirm_now = True
+                else:
+                    confirm_deadline = item.first_seen + self.recheck_delay
+                    confirm_now = now >= confirm_deadline - 1e-9
+                    if not confirm_now and (
+                        item.next_sample_at is None
+                        or now >= item.next_sample_at - 1e-9
+                    ):
+                        next_at = (
+                            now + effective
+                            if effective > 0
+                            else confirm_deadline
+                        )
+                        item.next_sample_at = min(next_at, confirm_deadline)
+                if confirm_now:
+                    del self._pending[key]
+                    if self.merge_enabled:
+                        self._merge_buffer.add(
+                            key, item.change, item.signature, item.entry, now
+                        )
+                    else:
+                        confirmed.append(item.change)
+                        if item.entry is not None:
+                            confirmed_entries[path] = item.entry
+                continue
+
+            if item is not None:
+                self._pending.pop(key, None)
+            if self.recheck_delay <= 0:
+                if self.merge_enabled:
+                    self._merge_buffer.add(key, change, signature, entry, now)
+                else:
+                    confirmed.append(change)
+                    if entry is not None:
+                        confirmed_entries[path] = entry
+                continue
+
+            next_sample_at = (
+                now + effective if effective > 0 else now + self.recheck_delay
+            )
+            next_sample_at = min(next_sample_at, now + self.recheck_delay)
+            self._pending[key] = _PendingItem(
+                change=change,
+                signature=signature,
+                first_seen=now,
+                last_seen=now,
+                entry=entry,
+                next_sample_at=next_sample_at,
             )
 
-        pending_paths = {key[1] for key in self._pending.keys()}
+        index_changed = False
+        if silent_changes:
+            index_changed = (
+                self._apply_changes_to_index(silent_changes, entries_map) or index_changed
+            )
+        if confirmed and not self.merge_enabled:
+            index_changed = (
+                self._apply_changes_to_index(confirmed, confirmed_entries) or index_changed
+            )
+        return confirmed, index_changed
+
+    def _maybe_flush_merge(self, now: float) -> Optional[str]:
+        if not self.merge_enabled or not self._merge_buffer:
+            return None
+        if not self._merge_buffer.is_due(now, has_pending=bool(self._pending)):
+            return None
+        items = self._merge_buffer.items()
+        if not items:
+            self._merge_buffer.clear()
+            return None
+        changes = [item.change for item in items]
+        entries = {
+            item.change.file_info.path: item.entry
+            for item in items
+            if item.entry is not None
+        }
+        self._merge_buffer.clear()
+        self._merge_buffer.mark_flushed(now)
+        self._apply_changes_to_index(changes, entries)
+        self._snapshot_cache = None
+        self._sort_changes(changes)
+        report = self._generate_report(changes)
+        self._refresh_pending_metadata()
+        self._refresh_status()
+        return report
+
+    def _process_scan_result(
+        self,
+        result: ScanResult,
+        now: float,
+    ) -> Tuple[bool, str, Optional[str]]:
+        if result.is_delta:
+            all_changes = self._compute_delta_changes(result)
+            observed_paths = self._delta_observed_paths(result)
+        else:
+            all_changes = self._compute_full_changes(result.entries)
+            observed_paths = None
+
+        confirmed, index_changed = self._ingest_changes(
+            all_changes,
+            result.entries,
+            now,
+            observed_paths=observed_paths,
+        )
+        self._refresh_pending_metadata()
+
+        report: Optional[str] = None
+        if self.merge_enabled:
+            revalidated, extra_changed = self._revalidate_merge_buffer(
+                observed_paths, now
+            )
+            index_changed = index_changed or extra_changed
+            if revalidated:
+                report = self._maybe_flush_merge(now)
+        elif confirmed:
+            self._sort_changes(confirmed)
+            report = self._generate_report(confirmed)
+
+        pending_paths = self._pending_paths()
         self._delete_removed_dirs(result, pending_paths)
         self._commit_dirs(result, pending_paths)
-        self._update_sync_token(result, pending_exists=bool(self._pending))
+        self._update_sync_token(result, pending_exists=self._has_outstanding())
 
-        self._pending_changes = (
-            [item.change for item in self._pending.values()] if self._pending else None
-        )
-        self._pending_timestamp = (
-            min(item.first_seen for item in self._pending.values())
-            if self._pending
-            else None
-        )
-
-        if index_changed:
+        if index_changed or report is not None:
             self._snapshot_cache = None
         self._scanned_count = self._index.entry_count()
-        self._status = "rechecking" if self._pending else "running"
+        self._refresh_status()
 
-        if confirmed:
-            type_order = {"added": 0, "removed": 1, "modified": 2}
-            confirmed.sort(
-                key=lambda change: (
-                    type_order.get(change.change_type, 9),
-                    change.file_info.path,
-                )
-            )
-            report = self._generate_report(confirmed)
+        if report is not None:
             return True, "目录变化检测", report
-
-        if self._pending:
-            return False, "等待二次确认", None
+        if self._has_outstanding():
+            return False, self._waiting_method(), None
         return False, "未完成", None
+
+    def _delta_observed_paths(self, result: ScanResult) -> Set[str]:
+        """计算 delta 扫描真正复核过的路径，避免误删未涉及的待确认状态。"""
+        observed: Set[str] = set(result.entries.keys())
+        observed.update(result.dirs.keys())
+        observed.update(result.removed_paths)
+        removed_prefixes = list(result.removed_paths)
+        observed_dirs = set(getattr(result, "observed_dirs", ()) or ())
+        candidates = {key[1] for key in self._pending.keys()}
+        if self.merge_enabled:
+            candidates |= self._merge_buffer.paths()
+        for path in candidates:
+            if path in observed:
+                continue
+            if _parent_of(path) in observed_dirs:
+                observed.add(path)
+                continue
+            for prefix in removed_prefixes:
+                if not prefix or path == prefix or path.startswith(prefix + "/"):
+                    observed.add(path)
+                    break
+        return observed
+
+    def _revalidate_merge_buffer(
+        self,
+        observed_paths: Optional[Set[str]],
+        now: float,
+    ) -> Tuple[bool, bool]:
+        """合并到期恰逢常规扫描时，先复核本轮未覆盖的待合并路径。"""
+        if not self.merge_enabled or not self._merge_buffer:
+            return True, False
+        if not self._merge_buffer.is_due(now, has_pending=bool(self._pending)):
+            return True, False
+        if observed_paths is None:
+            return True, False
+        missing = self._merge_buffer.paths() - observed_paths
+        if not missing:
+            return True, False
+        try:
+            states = self._sample_states(missing)
+        except Exception as exc:
+            logger.warning("合并到期复核路径采样失败，暂缓发送: %s", exc)
+            return False, False
+        _, index_changed = self._ingest_sampled_states(states, now)
+        self._refresh_pending_metadata()
+        return True, index_changed
+
+    # ------------------------------------------------------------------
+    # 定向采样与合并刷新
+    # ------------------------------------------------------------------
+    def next_due_time(self) -> Optional[float]:
+        """返回下一次定向采样或合并刷新的时间戳（epoch 秒）。"""
+        if not self._initialized or not self._baseline_ready or self._recovering:
+            return None
+        deadlines: List[float] = []
+        for item in self._pending.values():
+            if item.next_sample_at is not None:
+                deadlines.append(item.next_sample_at)
+            elif self.recheck_delay > 0:
+                deadlines.append(item.first_seen + self.recheck_delay)
+        if self.merge_enabled:
+            ready = self._merge_buffer.ready_at(has_pending=bool(self._pending))
+            if ready is not None:
+                deadlines.append(ready)
+        return min(deadlines) if deadlines else None
+
+    def _sample_states(self, paths: Iterable[str]) -> Dict[str, StatInfo]:
+        self._ensure_runtime()
+        source = self._runtime_source
+        ordered = sorted({path for path in paths if path is not None})
+        if self.source_type == "webdav":
+            return source.stat_many(ordered)
+        return source.stat_entries(ordered)
+
+    def _ingest_sampled_states(
+        self,
+        states: Dict[str, StatInfo],
+        now: float,
+    ) -> Tuple[List[FileChange], bool]:
+        entries: Dict[str, SourceEntry] = {}
+        removed_paths: Set[str] = set()
+        for rel, state in states.items():
+            if state.exists:
+                entries[rel] = self._state_to_entry(rel, state)
+            else:
+                removed_paths.add(rel)
+
+        result = ScanResult(
+            entries=entries,
+            removed_paths=removed_paths,
+            is_delta=True,
+            complete=True,
+            method="sample",
+        )
+        all_changes = self._compute_delta_changes(result)
+        return self._ingest_changes(
+            all_changes,
+            entries,
+            now,
+            observed_paths=set(states.keys()),
+        )
+
+    def _process_sampled_states(
+        self,
+        states: Dict[str, StatInfo],
+        now: float,
+    ) -> Tuple[bool, str, Optional[str]]:
+        confirmed, index_changed = self._ingest_sampled_states(states, now)
+        self._refresh_pending_metadata()
+
+        report: Optional[str] = None
+        if self.merge_enabled:
+            report = self._maybe_flush_merge(now)
+        elif confirmed:
+            self._sort_changes(confirmed)
+            report = self._generate_report(confirmed)
+
+        if index_changed or report is not None:
+            self._snapshot_cache = None
+            self._scanned_count = self._index.entry_count()
+        self._refresh_status()
+
+        if report is not None:
+            return True, "目录变化检测", report
+        if self._has_outstanding():
+            return False, self._waiting_method(), None
+        return False, "未完成", None
+
+    def sample(self) -> Tuple[bool, str, Optional[str]]:
+        """独立唤醒采样：仅复核待确认/待合并路径，不扫描整棵目录树。"""
+        if not self._enabled:
+            return False, "未启用", None
+
+        valid, reason = self._validate_target()
+        if not valid:
+            self._status = "error"
+            self._source_error = reason
+            logger.warning("目录监控配置无效: %s", reason)
+            return False, reason or "路径不存在", None
+
+        if not self._initialized or not self._baseline_ready or self._recovering:
+            return self.check()
+
+        try:
+            self._ensure_runtime()
+        except Exception as exc:
+            return self._handle_scan_error(str(exc), "扫描失败")
+
+        if self.source_type == "path":
+            current_identity = self._local_root_identity()
+            stored_identity = self._root_identity or self._index.meta_get(
+                "local_root_identity"
+            )
+            if (
+                current_identity
+                and stored_identity
+                and current_identity != stored_identity
+            ):
+                return self._handle_scan_error(
+                    "挂载目录标识变化，疑似挂载已断开", "扫描失败"
+                )
+
+        paths = self._pending_paths()
+        if not paths:
+            self._refresh_status()
+            return False, "未完成", None
+
+        now = time.time()
+        try:
+            states = self._sample_states(paths)
+        except SourceNotFound as exc:
+            return self._handle_scan_error(str(exc) or "路径不存在", "路径不存在")
+        except SourceError as exc:
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+        except Exception as exc:
+            logger.exception("目录监控采样失败")
+            method = "连接失败" if self.source_type == "webdav" else "扫描失败"
+            return self._handle_scan_error(str(exc), method)
+
+        self._source_error = None
+        return self._process_sampled_states(states, now)
 
     # ------------------------------------------------------------------
     # 对外接口
@@ -884,7 +1288,7 @@ class DirectoryMonitor(BaseMonitor):
                     "挂载目录标识变化，疑似挂载已断开", "扫描失败"
                 )
 
-        self._status = "rechecking" if self._pending else "running"
+        self._refresh_status()
         if self.detect_modified:
             periodic_interval = self.full_verify_interval
         else:
@@ -1065,6 +1469,9 @@ class DirectoryMonitor(BaseMonitor):
             "summary": "新增 %d, 删除 %d, 修改 %d"
             % (len(added), len(removed), len(modified)),
             "actions": unique_actions,
+            "group_by_folder": bool(self.group_by_folder),
+            "fold_volumes": bool(self.fold_volumes),
+            "fold_min": int(self.fold_min),
         }
 
         lines = [
@@ -1115,6 +1522,7 @@ class DirectoryMonitor(BaseMonitor):
         self._pending_changes = None
         self._pending_timestamp = None
         self._pending.clear()
+        self._merge_buffer.reset()
         self._initialized = False
         self._baseline_ready = False
         self._recovering = False

@@ -53,7 +53,7 @@
         stopped: { label: '已停止', tone: 'neutral', icon: 'stop', pulsing: false },
         initializing: { label: '初始化中', tone: 'blue', icon: 'refresh', pulsing: true },
         running: { label: '运行中', tone: 'success', icon: 'play', pulsing: true },
-        rechecking: { label: '复核中', tone: 'warning', icon: 'eye', pulsing: true },
+        rechecking: { label: '稳定性检测', tone: 'warning', icon: 'eye', pulsing: true },
         error: { label: '异常', tone: 'danger', icon: 'alert', pulsing: false },
         recovering: { label: '恢复中', tone: 'purple', icon: 'rotateCcw', pulsing: true },
         stopping: { label: '停止中', tone: 'warning', icon: 'stop', pulsing: true },

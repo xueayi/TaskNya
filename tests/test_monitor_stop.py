@@ -1,4 +1,5 @@
 # -*- coding: utf-8 -*-
+import copy
 import os
 import time
 import threading
@@ -9,7 +10,8 @@ from core.config import DEFAULT_CONFIG
 def test_monitor_stop_responsiveness():
     """测试监控程序是否能响应停止信号"""
     # 使用一个小时间片作为检查间隔
-    config = DEFAULT_CONFIG.copy()
+    default_snapshot = copy.deepcopy(DEFAULT_CONFIG)
+    config = copy.deepcopy(DEFAULT_CONFIG)
     config['monitor']['check_interval'] = 5  # 5秒检查一次
     config['monitor']['logprint'] = 1
     config['monitor']['project_name'] = "TestStop"
@@ -49,6 +51,7 @@ def test_monitor_stop_responsiveness():
     # 验证是否及时停止（应该在 3 秒内停止，尽管 check_interval 是 5 秒）
     assert not monitor_thread.is_alive(), "监控线程未能在超时时间内停止"
     assert end_time - start_time < 3, f"停止响应太慢: {end_time - start_time}s"
+    assert DEFAULT_CONFIG == default_snapshot, "测试配置不应污染全局默认配置"
 
 if __name__ == "__main__":
     pytest.main([__file__])
