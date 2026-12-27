@@ -1,3 +1,28 @@
+# TaskNya v2.2.0 正式发布说明
+
+发布日期：2026-12-27
+
+本版本增强文件与目录监控的稳定性检测，新增定向采样、智能合并、分目录分组与分卷折叠，并完善相关配置与通知展示。
+
+## 稳定性检测与定向采样
+
+- `check_directory_recheck_delay` 复用为稳定窗口，默认沿用 60 秒，`0` 表示不等待；`check_interval` 默认 60 秒，可按任务调整巡检间隔。
+- 新增 `check_directory_sample_interval`（默认 30 秒）与同义的单文件字段 `check_file_sample_interval`（默认 30 秒）；有效采样间隔不超过稳定窗口，稳定窗口为 `0` 时无需采样。
+
+## 智能合并与报告整理
+
+- 新增 `check_directory_merge_enabled`（默认 `false`），开启后将短时间内多次通过稳定性检测的变化合并为一条通知；支持 `check_directory_merge_quiet`（默认 150 秒）、`check_directory_merge_max_wait`（默认 600 秒）和 `check_directory_merge_min_interval`（默认 600 秒）。
+- 新增 `check_directory_group_by_folder`（默认 `false`）按目录分组、`check_directory_fold_volumes`（默认 `false`）按卷折叠，以及 `check_directory_fold_min`（默认 `3`）设置折叠最低文件数（不小于 2 的整数）。
+- 报告 `report` 字典新增 `group_by_folder`、`fold_volumes`、`fold_min` 三个键，从当前任务的 `monitor` 配置读取，通知渲染据此展示；整批真实明细及计数完整保留。
+- 既有通知模板、链接、名言、样式与 Webhook 路由保持不变，不会改写用户模板。
+
+## 配置建议与升级说明
+
+- 新增能力默认关闭，可保持原有行为；对变化频繁或单次推送较多的目录任务，建议按实际负载适当增大巡检间隔、稳定窗口与采样间隔，并按需开启智能合并、分目录分组和分卷折叠。
+- 本版本兼容既有任务数据与配置，新增字段未显式配置时使用默认值，无需手工迁移。
+
+## 上一版本：v2.1.0
+
 # TaskNya v2.1.0 正式发布说明
 
 发布日期：2026-12-22
